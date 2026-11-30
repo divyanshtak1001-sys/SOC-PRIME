@@ -1,0 +1,65 @@
+"""Application configuration for SOC Prime using pydantic-settings."""
+
+from functools import lru_cache
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment and .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="SOC_PRIME_",
+        extra="ignore",
+    )
+
+    # Server configuration
+    host: str = Field(default="127.0.0.1", description="Backend binding host (default localhost)")
+    port: int = Field(default=8000, description="Backend binding port")
+    environment: str = Field(
+        default="development", description="Environment: development, test, production"
+    )
+    log_level: str = Field(default="INFO", description="Logging level")
+
+    # Security secrets (must be supplied via .env / environment; fail-closed if empty)
+    secret_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Application secret key for session auth (loaded from SOC_PRIME_SECRET_KEY)",
+    )
+    collector_token: SecretStr = Field(
+        default=SecretStr(""),
+        description="Dedicated bearer token for the collector endpoint (loaded from SOC_PRIME_COLLECTOR_TOKEN)",
+    )
+
+    # Database
+    database_url: str = Field(
+        default="sqlite:///./soc_prime.db",
+        description="Database connection URL",
+    )
+
+    # Ingestion safety limits
+    max_batch_size: int = Field(default=1000, description="Maximum number of events per batch")
+    max_request_body_bytes: int = Field(
+        default=10 * 1024 * 1024, description="Max request body size in bytes (10MB)"
+    )
+    max_upload_bytes: int = Field(
+        default=50 * 1024 * 1024, description="Max upload file size in bytes (50MB)"
+    )
+
+    # Rate limiting (requests per minute)
+    rate_limit_ingest: int = Field(default=60, description="Ingest requests per minute")
+    rate_limit_api: int = Field(default=120, description="API requests per minute")
+
+    # CORS settings
+    cors_origins: list[str] = Field(
+        default=["http://localhost:3000"],
+        description="Allowed CORS origins (UI origin only)",
+    )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Cached settings singleton."""
+    return Settings()

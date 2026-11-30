@@ -88,8 +88,6 @@ exclude = [
 
 [[tool.mypy.overrides]]
 module = [
-    "defusedxml.*",
-    "Evtx.*",
     "yaml.*",
 ]
 ignore_missing_imports = true
