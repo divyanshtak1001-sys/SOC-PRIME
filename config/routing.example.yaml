@@ -1,0 +1,11 @@
+# Example AI investigation routing policy for SOC Prime
+# Controls when an AI investigation run is scheduled for a Threat Case
+
+routing:
+  enabled: true
+  min_severity: "medium"        # low, medium, high, critical
+  min_confidence: "medium"      # low, medium, high
+  cooldown_minutes: 15          # Cooldown between investigations for the same case
+  daily_investigation_budget: 50 # Maximum automated AI investigations per 24h
+  max_steps_per_run: 8          # Bound agent loop execution steps
+  reinvestigate_on_new_evidence: true

@@ -1,0 +1,22 @@
+# Example account context configuration for SOC Prime
+# Maps known user and service accounts to SIDs and behavioral roles
+
+accounts:
+  - sid: "S-1-5-21-1234567890-123456789-1234567890-1001"
+    username: "labadmin"
+    domain: "LAB"
+    account_type: "human"
+    role: "administrator"
+    maintenance_window: null
+    allowed_admin_tools:
+      - "powershell.exe"
+      - "cmd.exe"
+      - "taskmgr.exe"
+
+  - sid: "S-1-5-18"
+    username: "SYSTEM"
+    domain: "NT AUTHORITY"
+    account_type: "service"
+    role: "system"
+    maintenance_window: "always"
+    allowed_admin_tools: ["*"]
