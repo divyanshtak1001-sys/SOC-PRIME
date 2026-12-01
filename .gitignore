@@ -53,9 +53,14 @@ wheels/
 *.log
 *.evtx
 logs/
+!packaging/windows-sensor/logs/
+!packaging/windows-sensor/logs/.gitkeep
 data/
 uploads/*
 !uploads/.gitkeep
+
+# Local TLS certificates for collector listener
+.certs/
 
 # Evaluation output and benchmarks
 eval/output/

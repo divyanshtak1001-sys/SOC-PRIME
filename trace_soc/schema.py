@@ -291,6 +291,31 @@ class ChannelCheckpointStatus(BaseModel):
     last_poll_utc: datetime | None = None
 
 
+class CollectorResourceUsage(BaseModel):
+    """Measured endpoint sensor resource usage and transmission telemetry."""
+
+    cpu_time_seconds: float | None = Field(default=None, ge=0.0)
+    working_set_mb: float | None = Field(default=None, ge=0.0)
+    private_memory_mb: float | None = Field(default=None, ge=0.0)
+    uptime_seconds: float | None = Field(default=None, ge=0.0)
+    events_sent_session: int | None = Field(default=None, ge=0)
+    last_successful_tx_utc: datetime | None = None
+    process_priority: str | None = Field(default=None, max_length=32)
+
+    @field_validator("last_successful_tx_utc", mode="before")
+    @classmethod
+    def validate_last_tx_time(cls, v: Any) -> datetime | None:
+        if v is None or v == "":
+            return None
+        if isinstance(v, str):
+            return parse_iso_utc(v)
+        if isinstance(v, datetime):
+            if v.tzinfo is None:
+                raise ValueError("last_successful_tx_utc must be timezone-aware")
+            return v.astimezone(UTC)
+        raise TypeError(f"Invalid last_successful_tx_utc type: {type(v).__name__}")
+
+
 class CollectorHeartbeatRequest(BaseModel):
     """Heartbeat payload submitted periodically by the Windows collector."""
 
@@ -300,6 +325,7 @@ class CollectorHeartbeatRequest(BaseModel):
     status: Literal["healthy", "degraded"] = "healthy"
     channels: list[ChannelCheckpointStatus] = Field(default_factory=list)
     last_error: str | None = Field(default=None, max_length=1024)
+    resource_usage: CollectorResourceUsage | None = None
 
     @field_validator("host", mode="before")
     @classmethod
@@ -374,4 +400,5 @@ class CollectorStatusResponse(BaseModel):
     total_lag_events: int
     channels: list[ChannelCheckpointStatus]
     last_error: str | None
+    resource_usage: CollectorResourceUsage | None = None
     recent_notices: list[CollectorNotice] = Field(default_factory=list)

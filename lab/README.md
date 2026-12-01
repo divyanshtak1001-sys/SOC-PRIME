@@ -1,7 +1,7 @@
 # SOC Prime — Windows Lab Sensor & Network Setup
 
-> **Operational Role:** Environment Setup & Lab Network Guide  
-> **Host Environment:** Kali Linux (running SOC Prime backend & SQLite store)  
+> **Operational Role:** Environment Setup & Lab Network Guide
+> **Host Environment:** Kali Linux (running SOC Prime backend & SQLite store)
 > **Sensor Environment:** Windows 10/11 Guest VM (running Sysmon, PowerShell 5.1 & Windows Collector)
 
 ---
@@ -130,19 +130,15 @@ uvicorn api.collector_app:collector_app --host 192.168.56.1 --port 8001
 ```
 
 ### Step 6: Install Collector on Windows VM
-Inside the Windows VM (elevated Administrator PowerShell):
-
-```powershell
-cd C:\path\to\soc_prime\collector
-.\install-collector.ps1
-```
-Paste your collector token when prompted (from `SOC_PRIME_COLLECTOR_TOKEN` in Kali `.env`).
+Transfer `SOC-Prime-Windows-Sensor.zip` to the Windows VM, extract it, and double-click:
+`Install-and-Start-SOCPrime.bat`
+(Runs cleanly as `NT AUTHORITY\LOCAL SERVICE`, never `SYSTEM`, with DPAPI token protection and automatic channel permission verification.)
 
 ### Step 7: Verify Sensor-to-Backend Connectivity
 From Windows VM PowerShell:
 ```powershell
-Invoke-WebRequest -Uri "http://192.168.56.1:8001/health" -UseBasicParsing
-# Expected response: StatusCode: 200, Content: {"status":"ok"}
+Invoke-WebRequest -Uri "http://192.168.56.1:8001/api/v1/health" -UseBasicParsing
+# Expected response: StatusCode: 200, Content: {"status":"ok",...}
 ```
 
 From Kali host, verify collector registration:

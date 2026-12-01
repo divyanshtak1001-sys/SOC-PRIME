@@ -293,12 +293,71 @@ def test_collector_heartbeat_and_status(temp_store: SqliteEventStore) -> None:
     assert status_resp.collector_id == "col-win11-01"
     assert status_resp.total_lag_events == 12
     assert status_resp.status == "healthy"
+    assert status_resp.resource_usage is None
 
     # List collectors
     collectors = temp_store.list_collectors(offline_threshold_seconds=120)
     assert len(collectors) == 1
     assert collectors[0].collector_id == "col-win11-01"
     assert collectors[0].total_lag_events == 12
+
+
+def test_collector_heartbeat_with_resource_usage(
+    temp_store: SqliteEventStore, test_client: TestClient
+) -> None:
+    """Heartbeat accepts optional resource_usage telemetry and preserves backwards compatibility."""
+    tx_time = "2026-12-01T09:10:00Z"
+    hb_payload = {
+        "collector_id": "col-win10-sensor",
+        "host": "WIN10-LAB-VM",
+        "status": "healthy",
+        "collector_version": "1.1.0",
+        "channels": [
+            {"channel": "Security", "last_record_id": 250, "lag_events": 0},
+        ],
+        "resource_usage": {
+            "cpu_time_seconds": 1.45,
+            "working_set_mb": 48.25,
+            "private_memory_mb": 42.10,
+            "uptime_seconds": 300.0,
+            "events_sent_session": 18,
+            "last_successful_tx_utc": tx_time,
+            "process_priority": "BelowNormal",
+        },
+    }
+
+    hb_res = test_client.post(
+        "/api/v1/collectors/heartbeat",
+        json=hb_payload,
+        headers={"Authorization": f"Bearer {VALID_COLLECTOR_TOKEN}"},
+    )
+    assert hb_res.status_code == 200
+    body = hb_res.json()
+    assert body["collector_id"] == "col-win10-sensor"
+    assert body["resource_usage"]["working_set_mb"] == 48.25
+    assert body["resource_usage"]["events_sent_session"] == 18
+
+    list_res = test_client.get("/api/v1/collectors")
+    assert list_res.status_code == 200
+    cols = list_res.json()
+    matched = [c for c in cols if c["collector_id"] == "col-win10-sensor"]
+    assert len(matched) == 1
+    assert matched[0]["resource_usage"]["cpu_time_seconds"] == 1.45
+    assert matched[0]["resource_usage"]["process_priority"] == "BelowNormal"
+
+    # Subsequent heartbeat omitting resource_usage preserves existing record cleanly
+    res2 = test_client.post(
+        "/api/v1/collectors/heartbeat",
+        json={
+            "collector_id": "col-win10-sensor",
+            "host": "WIN10-LAB-VM",
+            "status": "healthy",
+            "channels": [{"channel": "Security", "last_record_id": 260, "lag_events": 0}],
+        },
+        headers={"Authorization": f"Bearer {VALID_COLLECTOR_TOKEN}"},
+    )
+    assert res2.status_code == 200
+    assert res2.json()["resource_usage"]["working_set_mb"] == 48.25
 
 
 def test_collector_checkpoint_reset_notice(temp_store: SqliteEventStore) -> None:

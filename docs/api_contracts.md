@@ -145,9 +145,9 @@ Periodic heartbeat submitted by the Windows collector with per-channel lag metri
 ### Request Contract (`CollectorHeartbeatRequest`)
 ```json
 {
-  "collector_id": "win11-lab-vm-01",
-  "host": "win11-lab-vm",
-  "collector_version": "1.0.0",
+  "collector_id": "win10-lab-vm-01",
+  "host": "win10-lab-vm",
+  "collector_version": "1.1.0",
   "status": "healthy",
   "channels": [
     {
@@ -155,18 +155,29 @@ Periodic heartbeat submitted by the Windows collector with per-channel lag metri
       "last_record_id": 1050,
       "lag_events": 12
     }
-  ]
+  ],
+  "resource_usage": {
+    "cpu_time_seconds": 1.45,
+    "working_set_mb": 48.2,
+    "private_memory_mb": 42.1,
+    "uptime_seconds": 300.0,
+    "events_sent_session": 18,
+    "last_successful_tx_utc": "2026-12-01T09:10:00Z",
+    "process_priority": "BelowNormal"
+  }
 }
 ```
+> Note: `resource_usage` is optional and backwards-compatible with P2 collectors.
 
 ### Response Contract (`CollectorStatusResponse`)
 ```json
 {
-  "collector_id": "win11-lab-vm-01",
-  "host": "win11-lab-vm",
+  "collector_id": "win10-lab-vm-01",
+  "host": "win10-lab-vm",
   "status": "healthy",
-  "first_seen_utc": "2026-11-30T10:00:00Z",
-  "last_seen_utc": "2026-11-30T10:15:00Z",
+  "collector_version": "1.1.0",
+  "last_seen_utc": "2026-12-01T09:15:00Z",
+  "lag_seconds": 0.12,
   "total_lag_events": 12,
   "channels": [
     {
@@ -175,6 +186,16 @@ Periodic heartbeat submitted by the Windows collector with per-channel lag metri
       "lag_events": 12
     }
   ],
+  "last_error": null,
+  "resource_usage": {
+    "cpu_time_seconds": 1.45,
+    "working_set_mb": 48.2,
+    "private_memory_mb": 42.1,
+    "uptime_seconds": 300.0,
+    "events_sent_session": 18,
+    "last_successful_tx_utc": "2026-12-01T09:10:00Z",
+    "process_priority": "BelowNormal"
+  },
   "recent_notices": []
 }
 ```

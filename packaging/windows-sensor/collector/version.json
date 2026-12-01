@@ -1,0 +1,13 @@
+{
+  "component": "soc-prime-windows-sensor",
+  "collector_version": "1.1.0",
+  "runtime": "Windows PowerShell 5.1 (.NET Framework 4.x built-in)",
+  "external_dependencies": [],
+  "execution_identity": "NT AUTHORITY\\LOCAL SERVICE",
+  "api_contract": {
+    "health": "/api/v1/health",
+    "ingest": "/api/v1/ingest/raw-xml",
+    "heartbeat": "/api/v1/collectors/heartbeat",
+    "checkpoint_reset": "/api/v1/collectors/checkpoint-reset"
+  }
+}

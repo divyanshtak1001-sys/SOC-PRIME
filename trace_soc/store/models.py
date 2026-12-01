@@ -104,6 +104,7 @@ class CollectorModel(Base):
     channels_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     total_lag_events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resource_usage_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class CollectorNoticeModel(Base):

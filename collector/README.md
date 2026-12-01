@@ -1,7 +1,7 @@
 # SOC Prime — Windows Telemetry Collector
 
-> **Component:** PowerShell 5.1 Event Log Collector  
-> **Target Sensor:** Dedicated Windows 10/11 Lab Virtual Machine  
+> **Component:** PowerShell 5.1 Event Log Collector
+> **Target Sensor:** Dedicated Windows 10/11 Lab Virtual Machine
 > **Backend Integration:** `POST /api/v1/ingest/raw-xml` on the scoped host-only listener (`http://192.168.56.1:8001`)
 
 ---
@@ -55,10 +55,11 @@ grep SOC_PRIME_COLLECTOR_TOKEN .env
 ```
 
 The installer will:
-1. Create `C:\ProgramData\SOCPrime\`.
-2. Copy `windows_collector.ps1` and initialize `config.json`.
-3. Store the token into `C:\ProgramData\SOCPrime\collector.token`.
-4. Register a Windows Scheduled Task (`SOCPrimeCollector`) set to run at startup under `NT AUTHORITY\SYSTEM`.
+1. Create `C:\ProgramData\SOCPrime\` (`collector\`, `config\`, `state\`, `logs\`) with strict least-privilege NTFS ACLs.
+2. Prompt for connection parameters, server TLS SHA-256 pin verification, and authentication token (`SOC_PRIME_COLLECTOR_TOKEN`).
+3. Protect the token via Windows DPAPI (`collector.token.dpapi`) inside `NT AUTHORITY\LOCAL SERVICE`.
+4. Grant read-only (`0x1`) event channel permissions (via `Event Log Readers` + read-only SDDL where needed — never `SYSTEM` and never Clear access) and verify every enabled channel before completing.
+5. Register Windows Scheduled Task (`SOCPrimeCollector`) to run silently in the background under `NT AUTHORITY\LOCAL SERVICE`.
 
 ---
 
@@ -129,7 +130,7 @@ Stop-ScheduledTask -TaskName "SOCPrimeCollector"
 | HTTP 403 Forbidden | Token mismatch with host `.env` | Ensure token in `collector.token` matches `SOC_PRIME_COLLECTOR_TOKEN` on host. |
 | Connection Refused | Host collector listener not running | Start backend on Kali: `uvicorn api.collector_app:collector_app --host 192.168.56.1 --port 8001`. |
 | Port unreachable | Firewall blocking port 8001 | Check Kali ufw: `sudo ufw allow in on vboxnet0 to 192.168.56.1 port 8001`. |
-| "Access is denied" on Security log | Insufficient privileges | Collector must run as Administrator or `NT AUTHORITY\SYSTEM`. |
+| "Access is denied" on Security log | `LOCAL SERVICE` lacks `Event Log Readers` refresh or read-only SDDL | Reboot VM or re-run installer and accept read-only `(A;;0x1;;;S-1-5-19)` SDDL verification (never run as `SYSTEM`). |
 
 ---
 

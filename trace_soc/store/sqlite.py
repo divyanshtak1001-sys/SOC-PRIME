@@ -34,6 +34,7 @@ from trace_soc.schema import (
     CheckpointResetRequest,
     CollectorHeartbeatRequest,
     CollectorNotice,
+    CollectorResourceUsage,
     CollectorStatusResponse,
     EventFilter,
     NormalizedEvent,
@@ -503,6 +504,12 @@ class SqliteEventStore(EventStore):
         if isinstance(raw_channels, str):
             raw_channels = json.loads(raw_channels)
         channels = [ChannelCheckpointStatus.model_validate(c) for c in (raw_channels or [])]
+        raw_usage = model.resource_usage_json
+        if isinstance(raw_usage, str):
+            raw_usage = json.loads(raw_usage)
+        resource_usage = (
+            CollectorResourceUsage.model_validate(raw_usage) if raw_usage is not None else None
+        )
         return CollectorStatusResponse(
             collector_id=model.collector_id,
             host=model.host,
@@ -513,6 +520,7 @@ class SqliteEventStore(EventStore):
             total_lag_events=model.total_lag_events,
             channels=channels,
             last_error=model.last_error,
+            resource_usage=resource_usage,
             recent_notices=notices,
         )
 
@@ -521,6 +529,11 @@ class SqliteEventStore(EventStore):
         seen_now = now_utc()
         total_lag = sum(c.lag_events or 0 for c in heartbeat.channels)
         channels_payload = [c.model_dump(mode="json") for c in heartbeat.channels]
+        usage_payload = (
+            heartbeat.resource_usage.model_dump(mode="json")
+            if heartbeat.resource_usage is not None
+            else None
+        )
 
         with self.session_factory() as session:
             existing = session.execute(
@@ -537,6 +550,7 @@ class SqliteEventStore(EventStore):
                     channels_json=channels_payload,
                     total_lag_events=total_lag,
                     last_error=heartbeat.last_error,
+                    resource_usage_json=usage_payload,
                 )
                 session.add(existing)
             else:
@@ -547,6 +561,8 @@ class SqliteEventStore(EventStore):
                 existing.channels_json = channels_payload
                 existing.total_lag_events = total_lag
                 existing.last_error = heartbeat.last_error
+                if usage_payload is not None:
+                    existing.resource_usage_json = usage_payload
 
             session.commit()
             session.refresh(existing)
