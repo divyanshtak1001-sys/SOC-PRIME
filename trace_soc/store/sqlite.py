@@ -9,6 +9,7 @@ Enforces:
 """
 
 import base64
+import hashlib
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -28,9 +29,25 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
-from trace_soc.schema import EventFilter, NormalizedEvent
+from trace_soc.schema import (
+    ChannelCheckpointStatus,
+    CheckpointResetRequest,
+    CollectorHeartbeatRequest,
+    CollectorNotice,
+    CollectorStatusResponse,
+    EventFilter,
+    NormalizedEvent,
+    QuarantinedEvent,
+)
 from trace_soc.store.base import EventStore
-from trace_soc.store.models import Base, EventModel
+from trace_soc.store.models import (
+    Base,
+    CollectorModel,
+    CollectorNoticeModel,
+    EventModel,
+    QuarantinedEventModel,
+)
+from trace_soc.timeutil import now_utc
 
 
 def _encode_cursor(dt: datetime, row_id: int) -> str:
@@ -354,3 +371,291 @@ class SqliteEventStore(EventStore):
     def close(self) -> None:
         """Dispose the SQLAlchemy engine."""
         self.engine.dispose()
+
+    def add_mixed_batch(
+        self,
+        events: list[NormalizedEvent],
+        quarantined: list[QuarantinedEvent],
+    ) -> tuple[set[str], set[str]]:
+        """Atomically persist valid normalized events and quarantined raw payloads."""
+        accepted_uids: set[str] = set()
+        duplicate_uids: set[str] = set()
+        seen_uids: set[str] = set()
+        seen_quids: set[str] = set()
+
+        with self.session_factory() as session:
+            if events:
+                uids = [e.event_uid for e in events]
+                existing_uids = set(
+                    session.execute(
+                        select(EventModel.event_uid).where(EventModel.event_uid.in_(uids))
+                    )
+                    .scalars()
+                    .all()
+                )
+            else:
+                existing_uids = set()
+
+            if quarantined:
+                quids = [q.quarantine_uid for q in quarantined]
+                existing_quids = set(
+                    session.execute(
+                        select(QuarantinedEventModel.quarantine_uid).where(
+                            QuarantinedEventModel.quarantine_uid.in_(quids)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            else:
+                existing_quids = set()
+
+            for event in events:
+                if event.event_uid in existing_uids or event.event_uid in seen_uids:
+                    duplicate_uids.add(event.event_uid)
+                    continue
+                seen_uids.add(event.event_uid)
+                accepted_uids.add(event.event_uid)
+                session.add(self._to_model(event))
+
+            for q in quarantined:
+                if q.quarantine_uid in existing_quids or q.quarantine_uid in seen_quids:
+                    continue
+                seen_quids.add(q.quarantine_uid)
+                session.add(
+                    QuarantinedEventModel(
+                        quarantine_uid=q.quarantine_uid,
+                        batch_id=q.batch_id,
+                        collector_id=q.collector_id,
+                        channel_hint=q.channel_hint,
+                        record_id_hint=q.record_id_hint,
+                        raw_payload=q.raw_payload,
+                        raw_sha256=q.raw_sha256,
+                        error_code=q.error_code,
+                        error_detail=q.error_detail,
+                        quarantined_at_utc=q.quarantined_at_utc.astimezone(UTC),
+                        status=q.status,
+                    )
+                )
+
+            session.commit()
+
+        return accepted_uids, duplicate_uids
+
+    @staticmethod
+    def _to_quarantined_schema(model: QuarantinedEventModel) -> QuarantinedEvent:
+        q_time = model.quarantined_at_utc
+        if q_time.tzinfo is None:
+            q_time = q_time.replace(tzinfo=UTC)
+        return QuarantinedEvent(
+            quarantine_uid=model.quarantine_uid,
+            batch_id=model.batch_id,
+            collector_id=model.collector_id,
+            channel_hint=model.channel_hint,
+            record_id_hint=model.record_id_hint,
+            raw_payload=model.raw_payload,
+            raw_sha256=model.raw_sha256,
+            error_code=model.error_code,
+            error_detail=model.error_detail,
+            quarantined_at_utc=q_time,
+            status=model.status,  # type: ignore[arg-type]
+        )
+
+    def get_quarantined(self, quarantine_uid: str) -> QuarantinedEvent | None:
+        """Retrieve a quarantined event record by quarantine_uid."""
+        with self.session_factory() as session:
+            model = session.execute(
+                select(QuarantinedEventModel).where(
+                    QuarantinedEventModel.quarantine_uid == quarantine_uid
+                )
+            ).scalar_one_or_none()
+            if model is None:
+                return None
+            return self._to_quarantined_schema(model)
+
+    def list_quarantined(self, limit: int = 100) -> list[QuarantinedEvent]:
+        """List recent quarantined events ordered newest first."""
+        capped = max(1, min(limit, 500))
+        with self.session_factory() as session:
+            rows = (
+                session.execute(
+                    select(QuarantinedEventModel)
+                    .order_by(QuarantinedEventModel.id.desc())
+                    .limit(capped)
+                )
+                .scalars()
+                .all()
+            )
+            return [self._to_quarantined_schema(r) for r in rows]
+
+    @staticmethod
+    def _build_collector_status(
+        model: CollectorModel,
+        notices: list[CollectorNotice],
+        offline_threshold_seconds: int,
+    ) -> CollectorStatusResponse:
+        last_seen = model.last_seen_utc
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=UTC)
+        lag_seconds = max(0.0, (now_utc() - last_seen).total_seconds())
+        effective_status = "offline" if lag_seconds > offline_threshold_seconds else model.status
+        raw_channels = model.channels_json
+        if isinstance(raw_channels, str):
+            raw_channels = json.loads(raw_channels)
+        channels = [ChannelCheckpointStatus.model_validate(c) for c in (raw_channels or [])]
+        return CollectorStatusResponse(
+            collector_id=model.collector_id,
+            host=model.host,
+            status=effective_status,
+            collector_version=model.collector_version,
+            last_seen_utc=last_seen,
+            lag_seconds=round(lag_seconds, 3),
+            total_lag_events=model.total_lag_events,
+            channels=channels,
+            last_error=model.last_error,
+            recent_notices=notices,
+        )
+
+    def record_heartbeat(self, heartbeat: CollectorHeartbeatRequest) -> CollectorStatusResponse:
+        """Upsert collector heartbeat, channel checkpoints, and lag metrics."""
+        seen_now = now_utc()
+        total_lag = sum(c.lag_events or 0 for c in heartbeat.channels)
+        channels_payload = [c.model_dump(mode="json") for c in heartbeat.channels]
+
+        with self.session_factory() as session:
+            existing = session.execute(
+                select(CollectorModel).where(CollectorModel.collector_id == heartbeat.collector_id)
+            ).scalar_one_or_none()
+
+            if existing is None:
+                existing = CollectorModel(
+                    collector_id=heartbeat.collector_id,
+                    host=heartbeat.host,
+                    status=heartbeat.status,
+                    collector_version=heartbeat.collector_version,
+                    last_seen_utc=seen_now,
+                    channels_json=channels_payload,
+                    total_lag_events=total_lag,
+                    last_error=heartbeat.last_error,
+                )
+                session.add(existing)
+            else:
+                existing.host = heartbeat.host
+                existing.status = heartbeat.status
+                existing.collector_version = heartbeat.collector_version
+                existing.last_seen_utc = seen_now
+                existing.channels_json = channels_payload
+                existing.total_lag_events = total_lag
+                existing.last_error = heartbeat.last_error
+
+            session.commit()
+            session.refresh(existing)
+            return self._build_collector_status(existing, [], offline_threshold_seconds=120)
+
+    def record_checkpoint_reset(self, notice: CheckpointResetRequest) -> CollectorNotice:
+        """Persist a collector checkpoint reset / log clear notice idempotently."""
+        key = (
+            f"{notice.collector_id}|{notice.channel.lower()}|"
+            f"{notice.previous_checkpoint}|{notice.observed_record_id}|"
+            f"{notice.noticed_at_utc.astimezone(UTC).isoformat()}"
+        )
+        notice_uid = f"ntc-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}"
+        received_now = now_utc()
+
+        with self.session_factory() as session:
+            existing = session.execute(
+                select(CollectorNoticeModel).where(CollectorNoticeModel.notice_uid == notice_uid)
+            ).scalar_one_or_none()
+
+            if existing is None:
+                existing = CollectorNoticeModel(
+                    notice_uid=notice_uid,
+                    collector_id=notice.collector_id,
+                    host=notice.host,
+                    channel=notice.channel,
+                    notice_type="checkpoint_reset",
+                    previous_checkpoint=notice.previous_checkpoint,
+                    observed_record_id=notice.observed_record_id,
+                    reason=notice.reason,
+                    details=notice.details,
+                    noticed_at_utc=notice.noticed_at_utc.astimezone(UTC),
+                    received_at_utc=received_now,
+                )
+                session.add(existing)
+                session.commit()
+                session.refresh(existing)
+
+            noticed_at = existing.noticed_at_utc
+            if noticed_at.tzinfo is None:
+                noticed_at = noticed_at.replace(tzinfo=UTC)
+            received_at = existing.received_at_utc
+            if received_at.tzinfo is None:
+                received_at = received_at.replace(tzinfo=UTC)
+
+            return CollectorNotice(
+                notice_uid=existing.notice_uid,
+                collector_id=existing.collector_id,
+                host=existing.host,
+                channel=existing.channel,
+                notice_type=existing.notice_type,
+                previous_checkpoint=existing.previous_checkpoint,
+                observed_record_id=existing.observed_record_id,
+                reason=existing.reason,
+                details=existing.details,
+                noticed_at_utc=noticed_at,
+                received_at_utc=received_at,
+            )
+
+    def list_collectors(
+        self, offline_threshold_seconds: int = 120
+    ) -> list[CollectorStatusResponse]:
+        """Return all registered collectors with computed lag and recent notices."""
+        with self.session_factory() as session:
+            collectors = (
+                session.execute(
+                    select(CollectorModel).order_by(CollectorModel.last_seen_utc.desc())
+                )
+                .scalars()
+                .all()
+            )
+            results: list[CollectorStatusResponse] = []
+            for c in collectors:
+                notice_rows = (
+                    session.execute(
+                        select(CollectorNoticeModel)
+                        .where(CollectorNoticeModel.collector_id == c.collector_id)
+                        .order_by(CollectorNoticeModel.received_at_utc.desc())
+                        .limit(10)
+                    )
+                    .scalars()
+                    .all()
+                )
+                notices: list[CollectorNotice] = []
+                for nr in notice_rows:
+                    noticed_at = (
+                        nr.noticed_at_utc
+                        if nr.noticed_at_utc.tzinfo is not None
+                        else nr.noticed_at_utc.replace(tzinfo=UTC)
+                    )
+                    received_at = (
+                        nr.received_at_utc
+                        if nr.received_at_utc.tzinfo is not None
+                        else nr.received_at_utc.replace(tzinfo=UTC)
+                    )
+                    notices.append(
+                        CollectorNotice(
+                            notice_uid=nr.notice_uid,
+                            collector_id=nr.collector_id,
+                            host=nr.host,
+                            channel=nr.channel,
+                            notice_type=nr.notice_type,
+                            previous_checkpoint=nr.previous_checkpoint,
+                            observed_record_id=nr.observed_record_id,
+                            reason=nr.reason,
+                            details=nr.details,
+                            noticed_at_utc=noticed_at,
+                            received_at_utc=received_at,
+                        )
+                    )
+                results.append(self._build_collector_status(c, notices, offline_threshold_seconds))
+            return results

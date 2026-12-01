@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from api.config import get_settings
+from api.routers.collectors import collector_push_router, collector_read_router
 from api.routers.health import router as health_router
 from api.routers.ingest import router as ingest_router
 
@@ -103,6 +104,8 @@ def create_app() -> FastAPI:
     # Mount routers under /api/v1
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(ingest_router, prefix="/api/v1")
+    app.include_router(collector_push_router, prefix="/api/v1")
+    app.include_router(collector_read_router, prefix="/api/v1")
 
     return app
 

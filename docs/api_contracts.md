@@ -73,3 +73,151 @@ Returns backend readiness and SQLite WAL verification:
   "wal_mode": true
 }
 ```
+
+
+---
+
+# SOC Prime — API Contracts (Phase P2 Additions)
+
+> **Status:** Implemented in Phase P2.
+
+## Dual-Listener Architecture
+- **Control Plane API (`http://127.0.0.1:8000`):** Mounts all endpoints including read/investigation APIs, health, and collector status. Strictly bound to localhost.
+- **Collector Endpoint (`http://192.168.56.1:8001`):** Mounts only health, `/api/v1/ingest/raw-xml`, and `/api/v1/collectors/` push routes. Bound exclusively to the host-only network adapter (`vboxnet0`).
+
+---
+
+## `POST /api/v1/ingest/raw-xml`
+
+Ingests raw Windows Event XML envelopes from the PowerShell collector.
+
+### Authentication & Limits
+- **Auth:** `Authorization: Bearer <SOC_PRIME_COLLECTOR_TOKEN>`
+- **Payload Size Limit:** Enforced via `RequestSizeLimitMiddleware` (default 10 MB) → `413 Content Too Large`
+- **Batch Count Limit:** Max batch size enforced against `SOC_PRIME_MAX_BATCH_SIZE` → `400 Bad Request`
+- **Rate Limiting:** Sliding window limiter → `429 Too Many Requests`
+- **Fault Tolerance:** Transient database errors return `503 Service Unavailable` with `Retry-After: 5` header (never 500, ensuring collector does NOT advance its checkpoint)
+
+### Request Contract (`RawXmlBatchRequest`)
+```json
+{
+  "batch_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "collector_id": "win11-lab-vm-01",
+  "events": [
+    {
+      "channel": "Security",
+      "record_id": 1001,
+      "raw_xml": "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>...</Event>"
+    }
+  ]
+}
+```
+
+### Response Contract (`RawXmlBatchResponse`)
+```json
+{
+  "batch_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "acknowledged": true,
+  "received": 1,
+  "accepted": 1,
+  "duplicates": 0,
+  "quarantined": 0,
+  "status": "success",
+  "results": [
+    {
+      "index": 0,
+      "channel": "Security",
+      "record_id": 1001,
+      "outcome": "accepted",
+      "event_uid": "evt-8f4b...",
+      "error_message": null
+    }
+  ]
+}
+```
+
+---
+
+## `POST /api/v1/collectors/heartbeat`
+
+Periodic heartbeat submitted by the Windows collector with per-channel lag metrics.
+
+### Request Contract (`CollectorHeartbeatRequest`)
+```json
+{
+  "collector_id": "win11-lab-vm-01",
+  "host": "win11-lab-vm",
+  "collector_version": "1.0.0",
+  "status": "healthy",
+  "channels": [
+    {
+      "channel": "Security",
+      "last_record_id": 1050,
+      "lag_events": 12
+    }
+  ]
+}
+```
+
+### Response Contract (`CollectorStatusResponse`)
+```json
+{
+  "collector_id": "win11-lab-vm-01",
+  "host": "win11-lab-vm",
+  "status": "healthy",
+  "first_seen_utc": "2026-11-30T10:00:00Z",
+  "last_seen_utc": "2026-11-30T10:15:00Z",
+  "total_lag_events": 12,
+  "channels": [
+    {
+      "channel": "Security",
+      "last_record_id": 1050,
+      "lag_events": 12
+    }
+  ],
+  "recent_notices": []
+}
+```
+
+---
+
+## `POST /api/v1/collectors/checkpoint-reset`
+
+Records an idempotent channel notice when a log clear (1102/104) or EventRecordID regression is observed.
+
+### Request Contract (`CheckpointResetRequest`)
+```json
+{
+  "collector_id": "win11-lab-vm-01",
+  "host": "win11-lab-vm",
+  "channel": "Security",
+  "previous_checkpoint": 5000,
+  "observed_record_id": 1,
+  "reason": "log_clear",
+  "details": "Detected log clearing event ID 1102"
+}
+```
+
+### Response Contract (`CollectorNotice`)
+```json
+{
+  "notice_uid": "not-e3b0c442...",
+  "collector_id": "win11-lab-vm-01",
+  "channel": "Security",
+  "reason": "log_clear",
+  "previous_checkpoint": 5000,
+  "observed_record_id": 1,
+  "details": "Detected log clearing event ID 1102",
+  "noticed_at_utc": "2026-11-30T10:15:30Z"
+}
+```
+
+---
+
+## `GET /api/v1/collectors` (Control Plane Only)
+Returns all registered collectors, their health status, lag metrics, and recent notices.
+
+---
+
+## `GET /api/v1/collectors/quarantined` (Control Plane Only)
+Lists recent quarantined raw XML event records with associated parsing/validation error details for analyst review.

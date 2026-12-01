@@ -168,6 +168,21 @@ class NormalizedEvent(BaseModel):
         """Return formatted event time in UTC ISO 8601 millisecond format."""
         return format_utc_ms(self.event_time_utc)
 
+    def core(self) -> dict[str, Any]:
+        """Return canonical source-independent core fields for equivalence verification."""
+        return {
+            "event_uid": self.event_uid,
+            "event_time_utc": self.formatted_event_time(),
+            "host": self.host,
+            "channel": self.channel,
+            "provider": self.provider,
+            "event_id": self.event_id,
+            "record_id": self.record_id,
+            "logon_type": self.logon_type,
+            "sid": self.sid,
+            "data": self.data,
+        }
+
 
 class EventFilter(BaseModel):
     """Filters for querying events in EventStore."""
@@ -183,9 +198,9 @@ class EventFilter(BaseModel):
 
 
 class BatchIngestRequest(BaseModel):
-    """Batch ingestion request schema from collector or uploader."""
+    """Batch ingestion request schema for pre-normalized events."""
 
-    batch_id: str = Field(description="Unique batch identifier")
+    batch_id: str = Field(min_length=1, description="Unique batch identifier")
     events: list[NormalizedEvent] = Field(description="List of normalized events to ingest")
 
 
@@ -199,3 +214,164 @@ class BatchIngestResponse(BaseModel):
     duplicates: int
     rejected: int
     errors: list[str] = Field(default_factory=list)
+
+
+class RawXmlEventEnvelope(BaseModel):
+    """Single raw Windows Event XML envelope submitted by the PowerShell collector."""
+
+    channel: str = Field(min_length=1, description="Source Windows event channel name")
+    record_id: int = Field(ge=0, description="Source EventRecordID reported by Get-WinEvent")
+    raw_xml: str = Field(min_length=1, description="Unmodified raw <Event> XML from ToXml()")
+
+
+class RawXmlBatchRequest(BaseModel):
+    """Versioned raw Windows XML collector batch request."""
+
+    batch_id: str = Field(min_length=1, max_length=128, description="Unique batch ID")
+    collector_id: str = Field(min_length=1, max_length=128, description="Collector identifier")
+    host: str | None = Field(default=None, description="Optional collector host hint")
+    events: list[RawXmlEventEnvelope] = Field(
+        min_length=1,
+        description="List of raw XML event envelopes",
+    )
+
+
+class RawXmlEventResult(BaseModel):
+    """Per-event durable terminal outcome inside a raw XML batch response."""
+
+    index: int
+    channel: str
+    record_id: int
+    outcome: Literal["accepted", "duplicate", "quarantined"]
+    event_uid: str | None = None
+    quarantine_uid: str | None = None
+    error: str | None = None
+
+
+class RawXmlBatchResponse(BaseModel):
+    """Acknowledgment response for POST /api/v1/ingest/raw-xml.
+
+    acknowledged=True only when every event in the batch reached a durable terminal
+    outcome (accepted, duplicate, or quarantined) in SQLite.
+    """
+
+    batch_id: str
+    status: Literal["success", "partial", "duplicate", "quarantined"]
+    acknowledged: bool
+    received: int
+    accepted: int
+    duplicates: int
+    quarantined: int
+    results: list[RawXmlEventResult]
+
+
+class QuarantinedEvent(BaseModel):
+    """Durable quarantine record for invalid or mismatched collector XML payloads."""
+
+    quarantine_uid: str
+    batch_id: str
+    collector_id: str
+    channel_hint: str
+    record_id_hint: int
+    raw_payload: str
+    raw_sha256: str
+    error_code: str
+    error_detail: str
+    quarantined_at_utc: datetime = Field(default_factory=now_utc)
+    status: Literal["quarantined", "resolved", "discarded"] = "quarantined"
+
+
+class ChannelCheckpointStatus(BaseModel):
+    """Per-channel checkpoint and lag telemetry reported in collector heartbeats."""
+
+    channel: str = Field(min_length=1)
+    last_record_id: int = Field(ge=0)
+    latest_channel_record_id: int | None = Field(default=None, ge=0)
+    lag_events: int | None = Field(default=None, ge=0)
+    last_poll_utc: datetime | None = None
+
+
+class CollectorHeartbeatRequest(BaseModel):
+    """Heartbeat payload submitted periodically by the Windows collector."""
+
+    collector_id: str = Field(min_length=1, max_length=128)
+    host: str = Field(min_length=1, max_length=128)
+    collector_version: str = Field(default="1.0.0", max_length=64)
+    status: Literal["healthy", "degraded"] = "healthy"
+    channels: list[ChannelCheckpointStatus] = Field(default_factory=list)
+    last_error: str | None = Field(default=None, max_length=1024)
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def normalize_heartbeat_host(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise TypeError("Host must be a string")
+        cleaned = v.strip().lower()
+        if not cleaned:
+            raise ValueError("Host cannot be empty")
+        return cleaned
+
+
+class CheckpointResetRequest(BaseModel):
+    """Notice submitted when a channel log clear or EventRecordID regression is detected."""
+
+    collector_id: str = Field(min_length=1, max_length=128)
+    host: str = Field(min_length=1, max_length=128)
+    channel: str = Field(min_length=1, max_length=128)
+    previous_checkpoint: int | None = Field(default=None, ge=0)
+    observed_record_id: int | None = Field(default=None, ge=0)
+    reason: str = Field(min_length=1, max_length=128)
+    details: str | None = Field(default=None, max_length=2048)
+    noticed_at_utc: datetime = Field(default_factory=now_utc)
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def normalize_notice_host(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise TypeError("Host must be a string")
+        cleaned = v.strip().lower()
+        if not cleaned:
+            raise ValueError("Host cannot be empty")
+        return cleaned
+
+    @field_validator("noticed_at_utc", mode="before")
+    @classmethod
+    def validate_noticed_time(cls, v: Any) -> datetime:
+        if isinstance(v, str):
+            return parse_iso_utc(v)
+        if isinstance(v, datetime):
+            if v.tzinfo is None:
+                raise ValueError("noticed_at_utc must be timezone-aware")
+            return v.astimezone(UTC)
+        raise TypeError(f"Invalid noticed_at_utc type: {type(v).__name__}")
+
+
+class CollectorNotice(BaseModel):
+    """Stored collector checkpoint reset or operational notice."""
+
+    notice_uid: str
+    collector_id: str
+    host: str
+    channel: str
+    notice_type: str
+    previous_checkpoint: int | None
+    observed_record_id: int | None
+    reason: str
+    details: str | None
+    noticed_at_utc: datetime
+    received_at_utc: datetime
+
+
+class CollectorStatusResponse(BaseModel):
+    """Collector status view returned by GET /api/v1/collectors."""
+
+    collector_id: str
+    host: str
+    status: str
+    collector_version: str
+    last_seen_utc: datetime
+    lag_seconds: float
+    total_lag_events: int
+    channels: list[ChannelCheckpointStatus]
+    last_error: str | None
+    recent_notices: list[CollectorNotice] = Field(default_factory=list)

@@ -65,3 +65,63 @@ class EventModel(Base):
         Index("ix_events_time_host", "event_time_utc", "host"),
         Index("ix_events_channel_event_id", "channel", "event_id"),
     )
+
+
+class QuarantinedEventModel(Base):
+    """Durable quarantine storage for invalid, mismatched, or unparseable raw events."""
+
+    __tablename__ = "quarantined_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    quarantine_uid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    batch_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    collector_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    channel_hint: Mapped[str] = mapped_column(String(128), nullable=False)
+    record_id_hint: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    raw_payload: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    error_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    error_detail: Mapped[str] = mapped_column(Text, nullable=False)
+    quarantined_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="quarantined")
+
+
+class CollectorModel(Base):
+    """Tracks registered Windows collectors, heartbeats, and channel lag."""
+
+    __tablename__ = "collectors"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    collector_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    host: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="healthy")
+    collector_version: Mapped[str] = mapped_column(String(64), nullable=False, default="1.0.0")
+    last_seen_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    channels_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    total_lag_events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class CollectorNoticeModel(Base):
+    """Tracks collector operational notices such as log clears and checkpoint resets."""
+
+    __tablename__ = "collector_notices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    notice_uid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    collector_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    host: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    channel: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    notice_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    previous_checkpoint: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    observed_record_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reason: Mapped[str] = mapped_column(String(128), nullable=False)
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    noticed_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    received_at_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )

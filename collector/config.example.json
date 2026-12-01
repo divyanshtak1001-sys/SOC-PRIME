@@ -1,0 +1,16 @@
+{
+  "backend_url": "http://192.168.56.1:8001",
+  "token_file": "C:\\ProgramData\\SOCPrime\\collector.token",
+  "collector_id": "win11-lab-vm-01",
+  "batch_size": 50,
+  "poll_interval_seconds": 5,
+  "heartbeat_interval_seconds": 30,
+  "checkpoint_file": "C:\\ProgramData\\SOCPrime\\checkpoints.json",
+  "log_file": "C:\\ProgramData\\SOCPrime\\collector.log",
+  "channels": [
+    "Microsoft-Windows-Sysmon/Operational",
+    "Security",
+    "Microsoft-Windows-PowerShell/Operational",
+    "System"
+  ]
+}

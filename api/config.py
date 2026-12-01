@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,12 +16,33 @@ class Settings(BaseSettings):
     )
 
     # Server configuration
-    host: str = Field(default="127.0.0.1", description="Backend binding host (default localhost)")
-    port: int = Field(default=8000, description="Backend binding port")
+    host: str = Field(default="127.0.0.1", description="Local API/UI binding host (localhost)")
+    port: int = Field(default=8000, description="Local API/UI binding port")
+    collector_host: str = Field(
+        default="127.0.0.1",
+        description="Scoped collector listener IP (e.g., VirtualBox host-only adapter 192.168.56.1)",
+    )
+    collector_port: int = Field(default=8001, description="Scoped collector listener port")
+    collector_offline_threshold_seconds: int = Field(
+        default=120,
+        description="Seconds without heartbeat before marking collector offline",
+    )
     environment: str = Field(
         default="development", description="Environment: development, test, production"
     )
     log_level: str = Field(default="INFO", description="Logging level")
+
+    @field_validator("host", "collector_host")
+    @classmethod
+    def forbid_wildcard_bind(cls, v: str) -> str:
+        """Never allow binding to 0.0.0.0 or :: wildcard addresses."""
+        cleaned = v.strip()
+        if cleaned in ("0.0.0.0", "::", "*"):  # noqa: S104 - explicitly rejecting wildcard bind
+            raise ValueError(
+                "Binding to wildcard address '0.0.0.0' or '::' is forbidden; "
+                "use 127.0.0.1 or the explicit host-only adapter IP."
+            )
+        return cleaned
 
     # Security secrets (must be supplied via .env / environment; fail-closed if empty)
     secret_key: SecretStr = Field(

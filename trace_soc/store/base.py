@@ -15,7 +15,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from datetime import datetime
 
-from trace_soc.schema import EventFilter, NormalizedEvent
+from trace_soc.schema import (
+    CheckpointResetRequest,
+    CollectorHeartbeatRequest,
+    CollectorNotice,
+    CollectorStatusResponse,
+    EventFilter,
+    NormalizedEvent,
+    QuarantinedEvent,
+)
 
 
 class EventStore(ABC):
@@ -41,8 +49,48 @@ class EventStore(ABC):
         ...
 
     @abstractmethod
+    def add_mixed_batch(
+        self,
+        events: list[NormalizedEvent],
+        quarantined: list[QuarantinedEvent],
+    ) -> tuple[set[str], set[str]]:
+        """Atomically persist valid events (skipping duplicates) and quarantined payloads.
+
+        Returns:
+            tuple[set[str], set[str]]: (newly_inserted_event_uids, duplicate_event_uids)
+        """
+        ...
+
+    @abstractmethod
     def get(self, uid: str) -> NormalizedEvent | None:
         """Retrieve an event by its unique deterministic event_uid."""
+        ...
+
+    @abstractmethod
+    def get_quarantined(self, quarantine_uid: str) -> QuarantinedEvent | None:
+        """Retrieve a quarantined event record by quarantine_uid."""
+        ...
+
+    @abstractmethod
+    def list_quarantined(self, limit: int = 100) -> list[QuarantinedEvent]:
+        """List recent quarantined events."""
+        ...
+
+    @abstractmethod
+    def record_heartbeat(self, heartbeat: CollectorHeartbeatRequest) -> CollectorStatusResponse:
+        """Upsert collector heartbeat, channel checkpoints, and lag metrics."""
+        ...
+
+    @abstractmethod
+    def record_checkpoint_reset(self, notice: CheckpointResetRequest) -> CollectorNotice:
+        """Persist a collector checkpoint reset / log clear notice."""
+        ...
+
+    @abstractmethod
+    def list_collectors(
+        self, offline_threshold_seconds: int = 120
+    ) -> list[CollectorStatusResponse]:
+        """Return all registered collectors with computed lag and recent notices."""
         ...
 
     @abstractmethod

@@ -12,12 +12,15 @@ from datetime import UTC, datetime
 
 # ISO 8601 regex verifying explicit timezone (Z or +/-HH:MM)
 _TIMEZONE_RE = re.compile(r"(Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
+_FRAC_SECONDS_RE = re.compile(r"\.(\d+)(?=(Z|[+-]\d{2}:?\d{2})$)", re.IGNORECASE)
 
 
 def parse_iso_utc(ts_str: str) -> datetime:
     """Parse an ISO 8601 timestamp string into a timezone-aware UTC datetime.
 
     Rejects timestamps without explicit timezone information.
+    Truncates sub-microsecond precision (>6 fractional digits, common in Windows 7-digit
+    SystemTime ticks) cleanly while callers preserve original_timestamp verbatim.
     Converts any timezone offset to UTC.
     """
     if not isinstance(ts_str, str):
@@ -33,8 +36,10 @@ def parse_iso_utc(ts_str: str) -> datetime:
             "Timezones must never be guessed; provide explicit UTC or offset."
         )
 
+    # Truncate >6 fractional digits (e.g., Windows 100ns FILETIME 7 digits) for Python 3.11 compatibility
+    normalized = _FRAC_SECONDS_RE.sub(lambda m: f".{m.group(1)[:6]}", stripped)
+
     # Standardize 'Z' to '+00:00' for Python's fromisoformat
-    normalized = stripped
     if normalized.endswith("Z") or normalized.endswith("z"):
         normalized = normalized[:-1] + "+00:00"
 

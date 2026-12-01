@@ -1,0 +1,33 @@
+flowchart TD
+  subgraph INPUT["1. Input modes"]
+    subgraph LIVE["Live Windows monitoring"]
+      VM["Dedicated Windows 11 lab VM"] --> SYSMON["Sysmon"]
+      VM --> SEC["Windows Security logs"]
+      VM --> PS["PowerShell / Operational"]
+      VM --> SYS["Windows System logs"]
+      SYSMON --> COL["PowerShell 5.1 collector"]
+      SEC --> COL
+      PS --> COL
+      SYS --> COL
+    end
+    UP["Upload & Analyze: EVTX / JSON / JSONL / defined CSV"]
+  end
+  COL --> API["FastAPI ingestion API"]
+  UP --> PARSE["Isolated upload parsers"]
+  PARSE --> NORM["Shared normalizer"]
+  API --> NORM
+  NORM --> STORE["SQLite WAL via EventStore interface\nRaw XML/JSON + SHA-256 + normalized event"]
+  STORE --> DET["Deterministic detection"]
+  DET --> SIGMA["Single-event rules\nSigma-compatible evaluator / pySigma decision gate"]
+  DET --> PY["Stateful Python correlation\nthresholds / sequences / distinct counts"]
+  CTX["Account + asset context\nSID / roles / allowlists / maintenance windows"] --> SIGMA
+  CTX --> PY
+  SIGMA --> FIND["Findings\nseverity + confidence + dedup + cooldown"]
+  PY --> FIND
+  FIND --> CASE["Threat Case Engine\nevents / entities / snapshots / lifecycle"]
+  CASE --> AI["Bounded read-only AI investigation\nGemini / Ollama provider interface"]
+  AI --> VERIFY["Code verification\nfact claims / evidence / unsupported claims"]
+  VERIFY --> OUT["Reports + human review\nL0 monitor / L1 recommend; no auto containment in V1"]
+  OUT --> UI["SOC Prime UI\nLive Events / Alerts / Case View / Collector Health\nLater: Upload / Analytics / Reports & Settings"]
+  EVAL["Testing & evaluation\npytest / precision / recall / latency / AI vs rules-only"] -.-> DET
+  EVAL -.-> AI
