@@ -21,6 +21,7 @@ from trace_soc.schema import (
     CollectorNotice,
     CollectorStatusResponse,
     EventFilter,
+    EventSummaryResponse,
     NormalizedEvent,
     QuarantinedEvent,
 )
@@ -120,6 +121,21 @@ class EventStore(ABC):
     @abstractmethod
     def count(self, filters: EventFilter | None = None) -> int:
         """Count total events matching the given filters."""
+        ...
+
+    @abstractmethod
+    def iter_ingested_after(
+        self,
+        since_utc: datetime | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> list[tuple[int, NormalizedEvent]]:
+        """Return newly ingested (row_id, event) pairs in insertion order for SSE tailing."""
+        ...
+
+    @abstractmethod
+    def get_event_summary(self, recent_minutes: int = 15) -> EventSummaryResponse:
+        """Compute summary telemetry counts directly from stored events."""
         ...
 
     @abstractmethod

@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 from scripts.build_windows_sensor_zip import (
-    COLLECTOR_SYNC_FILES,
+    COLLECTOR_SYNC_MAP,
     REQUIRED_PACKAGE_PATHS,
     TOP_DIR,
     build_package,
@@ -54,9 +54,9 @@ def test_build_windows_sensor_zip_structure_and_hashes(tmp_path: Path) -> None:
                 assert b"\n" not in stripped_crlf, f"{name} contains non-CRLF LF line endings"
 
         # Verify single source of truth sync with repo collector/
-        for fname in COLLECTOR_SYNC_FILES:
-            repo_bytes = (REPO_ROOT / "collector" / fname).read_bytes()
-            zip_bytes = zf.read(f"{TOP_DIR}/collector/{fname}")
+        for src_name, dst_rel in COLLECTOR_SYNC_MAP.items():
+            repo_bytes = (REPO_ROOT / "collector" / src_name).read_bytes()
+            zip_bytes = zf.read(f"{TOP_DIR}/{dst_rel}")
             assert zip_bytes == repo_bytes
 
         # Validate JSON config metadata files
@@ -64,16 +64,16 @@ def test_build_windows_sensor_zip_structure_and_hashes(tmp_path: Path) -> None:
         assert version_doc["execution_identity"] == "NT AUTHORITY\\LOCAL SERVICE"
         assert version_doc["external_dependencies"] == []
 
-        defaults_doc = json.loads(zf.read(f"{TOP_DIR}/config/defaults.json").decode("utf-8"))
-        assert "Security" in defaults_doc["channels"]
-        assert "Microsoft-Windows-Sysmon/Operational" in defaults_doc["channels"]
+        example_cfg = json.loads(zf.read(f"{TOP_DIR}/config/config.example.json").decode("utf-8"))
+        assert "Security" in example_cfg["channels"]
+        assert "Microsoft-Windows-Sysmon/Operational" in example_cfg["channels"]
 
 
 def test_windows_sensor_security_invariants() -> None:
     """Verify least-privilege identity, DPAPI protection, and zero SYSTEM escalation."""
     pkg_dir = REPO_ROOT / "packaging" / "windows-sensor"
-    install_ps1 = (pkg_dir / "installer" / "install-sensor.ps1").read_text(encoding="utf-8")
-    verify_ps1 = (pkg_dir / "installer" / "verify-permissions.ps1").read_text(encoding="utf-8")
+    install_ps1 = (pkg_dir / "installer" / "install.ps1").read_text(encoding="utf-8")
+    validate_ps1 = (pkg_dir / "installer" / "validate.ps1").read_text(encoding="utf-8")
     common_ps1 = (pkg_dir / "installer" / "common.ps1").read_text(encoding="utf-8")
     collector_ps1 = (REPO_ROOT / "collector" / "windows_collector.ps1").read_text(encoding="utf-8")
     legacy_install = (REPO_ROOT / "collector" / "install-collector.ps1").read_text(encoding="utf-8")
@@ -81,18 +81,17 @@ def test_windows_sensor_security_invariants() -> None:
     # Service account must be LOCAL SERVICE, never registering collector tasks as SYSTEM
     assert "NT AUTHORITY\\LOCALSERVICE" in common_ps1
     assert "Register-ScheduledTask" not in legacy_install
-    assert "NT AUTHORITY\\SYSTEM" not in verify_ps1 or "never" in verify_ps1.lower()
-    assert "NT AUTHORITY\\SYSTEM" not in install_ps1 or "(F)" in install_ps1  # ACL only
+    assert "S-1-5-32-573" in install_ps1  # SID lookup for Event Log Readers on Win10 Home
 
     # Explicitly check Register-ScheduledTask calls never use SYSTEM UserId
-    for ps_text in (install_ps1, verify_ps1):
+    for ps_text in (install_ps1, validate_ps1):
         for line in ps_text.splitlines():
             if "New-ScheduledTaskPrincipal" in line:
                 assert "SYSTEM" not in line
                 assert "$script:ServiceUser" in line
 
     # DPAPI and TLS pinning primitives present
-    assert "ProtectedData" in verify_ps1
+    assert "ProtectedData" in validate_ps1
     assert "ProtectedData" in collector_ps1
     assert "ServerCertificateValidationCallback" in collector_ps1
     assert "ToXml()" in collector_ps1

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Installs, validates, and starts the SOC Prime Windows Sensor under
-    least privilege (NT AUTHORITY\LOCAL SERVICE).
+    least privilege (NT AUTHORITY\LOCAL SERVICE) on Windows 10/11 (PowerShell 5.1).
 
 .PARAMETER PackageRoot
     Root directory of extracted SOC-Prime-Windows-Sensor package.
@@ -10,7 +10,7 @@
     Optional path to pre-built config.json for scripted validation/repair.
 
 .PARAMETER TokenPlaintextForAutomation
-    Optional SecureString token (for scripted test runs only; never log).
+    Optional SecureString token (never logged).
 #>
 
 [CmdletBinding()]
@@ -29,12 +29,13 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
 if (-not (Test-IsAdministrator)) {
-    Write-Host "ERROR: Installation requires Administrator privileges (one-time UAC elevation)." -ForegroundColor Red
+    Write-Host "ERROR: Installation requires one-time Administrator approval (UAC)." -ForegroundColor Red
     exit 1
 }
 
 $sourceCollector = Join-Path $PackageRoot "collector\windows_collector.ps1"
 $sourceVersion   = Join-Path $PackageRoot "collector\version.json"
+$sourceModules   = Join-Path $PackageRoot "collector\supporting_modules"
 
 if (!(Test-Path $sourceCollector)) {
     Write-Host "ERROR: Collector script not found at '$sourceCollector'." -ForegroundColor Red
@@ -47,6 +48,14 @@ Set-SocPrimeDirectoryAcls
 Copy-Item -Path $sourceCollector -Destination (Join-Path $script:CollectorDir "windows_collector.ps1") -Force
 if (Test-Path $sourceVersion) {
     Copy-Item -Path $sourceVersion -Destination (Join-Path $script:CollectorDir "version.json") -Force
+}
+if (Test-Path $sourceModules) {
+    $targetModules = Join-Path $script:CollectorDir "supporting_modules"
+    if (!(Test-Path $targetModules)) {
+        New-Item -ItemType Directory -Path $targetModules -Force | Out-Null
+    }
+    Copy-Item -Path (Join-Path $sourceModules "*") -Destination $targetModules -Recurse -Force
+    & icacls $targetModules /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" "BUILTIN\Administrators:(OI)(CI)(F)" "NT AUTHORITY\LOCAL SERVICE:(OI)(CI)(RX)" | Out-Null
 }
 
 Write-Host "[2/7] Running configuration wizard..." -ForegroundColor Cyan
@@ -62,27 +71,69 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
 
 $cfg = Get-Content -Path $script:ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
 
-# Store non-secret operational metadata readable by Status-SOCPrime.bat without UAC
+# Explicit channel availability verification (especially Sysmon on fresh Windows 10 Home VM)
+$availableChannels = @()
+$unavailableChannels = @()
+foreach ($ch in $cfg.channels) {
+    $probe = Get-ChannelSddl -Channel $ch
+    if ($probe.Exists) {
+        $availableChannels += $ch
+    } else {
+        $unavailableChannels += $ch
+    }
+}
+
+if ($unavailableChannels.Count -gt 0) {
+    Write-Host ""
+    foreach ($missingCh in $unavailableChannels) {
+        Write-Host "[UNAVAILABLE] Channel '$missingCh' does NOT exist on this Windows VM." -ForegroundColor Yellow
+    }
+    if ($unavailableChannels -contains "Microsoft-Windows-Sysmon/Operational") {
+        Write-Host "NOTE: Sysmon is NOT installed yet on this Windows 10 Home VM." -ForegroundColor Yellow
+        Write-Host "      SOC Prime will NEVER pretend to collect Sysmon events when the channel is absent." -ForegroundColor Yellow
+    }
+    if ($availableChannels.Count -eq 0) {
+        Write-Host "ERROR: Zero configured event channels are available on this host." -ForegroundColor Red
+        exit 1
+    }
+
+    if ([string]::IsNullOrWhiteSpace($NonInteractiveConfig)) {
+        Write-Host ""
+        Write-Host "Options:" -ForegroundColor White
+        Write-Host "  [1] Continue installing now with available channels ONLY ($($availableChannels -join ', '))" -ForegroundColor Gray
+        Write-Host "  [2] Cancel install now so you can install Sysmon first (recommended for full telemetry)" -ForegroundColor Gray
+        $opt = Read-Host "Select [1/2, default: 1]"
+        if ($opt.Trim() -eq "2") {
+            Write-Host "Installation paused at user request. Install Sysmon, then double-click INSTALL-AND-START.bat." -ForegroundColor Yellow
+            exit 1
+        }
+    }
+
+    $cfg.channels = $availableChannels
+    Write-AtomicUtf8Json -Path $script:ConfigFile -Object $cfg
+}
+
 $publicInfo = @{
-    backend_url        = $cfg.backend_url
-    tls_pinned_sha256  = $cfg.tls_pinned_sha256
-    collector_id       = $cfg.collector_id
-    channels           = $cfg.channels
-    execution_identity = "NT AUTHORITY\LOCAL SERVICE"
-    installed_at_utc   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+    backend_url          = $cfg.backend_url
+    tls_pinned_sha256    = $cfg.tls_pinned_sha256
+    collector_id         = $cfg.collector_id
+    channels             = $cfg.channels
+    unavailable_channels = $unavailableChannels
+    execution_identity   = "NT AUTHORITY\LOCAL SERVICE"
+    installed_at_utc     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
 }
 Write-AtomicUtf8Json -Path $script:PublicInfoFile -Object $publicInfo
 
-Write-Host "[3/7] Verifying Linux SOC Prime server health ($($cfg.backend_url))..." -ForegroundColor Cyan
+Write-Host "[3/7] Verifying Kali Linux SOC Prime server health ($($cfg.backend_url))..." -ForegroundColor Cyan
 $health = Test-SocPrimeHealth -BackendUrl $cfg.backend_url -PinnedSha256 $cfg.tls_pinned_sha256
 if (-not $health.Reachable) {
     Write-Host ""
-    Write-Host "ERROR: Cannot reach SOC Prime Linux server at $($cfg.backend_url)/api/v1/health" -ForegroundColor Red
+    Write-Host "ERROR: Cannot reach SOC Prime server at $($cfg.backend_url)/api/v1/health" -ForegroundColor Red
     Write-Host "Detail: $($health.Error)" -ForegroundColor Yellow
     Write-Host "Check:" -ForegroundColor Yellow
-    Write-Host "  1. VirtualBox Host-Only Adapter (Adapter 2 -> vboxnet0) is attached to this VM." -ForegroundColor Gray
-    Write-Host "  2. Kali host listener is running: uvicorn api.collector_app:collector_app --host <hostonly_ip> --port <port>" -ForegroundColor Gray
-    Write-Host "  3. Kali firewall permits incoming TCP on port <port> from vboxnet0." -ForegroundColor Gray
+    Write-Host "  1. VirtualBox Host-Only Adapter (Adapter 2 -> vboxnet0) is attached to your VM." -ForegroundColor Gray
+    Write-Host "  2. Kali listener is running: uvicorn api.collector_app:collector_app --host <hostonly_ip> --port <port>" -ForegroundColor Gray
+    Write-Host "  3. Kali firewall allows TCP <port> on vboxnet0." -ForegroundColor Gray
     exit 1
 }
 Write-Host "  -> Server health OK (version=$($health.Data.version), wal_mode=$($health.Data.wal_mode))" -ForegroundColor Green
@@ -107,20 +158,24 @@ if ([string]::IsNullOrWhiteSpace($plainToken)) {
 
 $stagingTokenPath = Join-Path $script:ConfigDir "token.staging"
 try {
-    # Stop existing collector task if reinstalling cleanly
     try { Stop-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue } catch {}
 
-    # Lock staging file strictly to SYSTEM, Administrators, LOCAL SERVICE
     [System.IO.File]::WriteAllText($stagingTokenPath, $plainToken, [System.Text.Encoding]::UTF8)
     $plainToken = $null
     & icacls $stagingTokenPath /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(F)" "BUILTIN\Administrators:(F)" "NT AUTHORITY\LOCAL SERVICE:(R)" | Out-Null
 
     Write-Host "[5/7] Configuring least-privilege channel permissions (NT AUTHORITY\LOCAL SERVICE)..." -ForegroundColor Cyan
 
-    # Add LOCAL SERVICE to built-in Event Log Readers group
-    & net localgroup "Event Log Readers" "NT AUTHORITY\LOCAL SERVICE" /add 2>&1 | Out-Null
+    # Resolve Event Log Readers by well-known SID S-1-5-32-573 (works on Windows 10 Home & localized builds)
+    try {
+        $elrSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-573")
+        $elrName = ($elrSid.Translate([System.Security.Principal.NTAccount])).Value
+        $elrShort = $elrName.Split('\')[-1]
+        Add-LocalGroupMember -Group $elrShort -Member "NT AUTHORITY\LOCAL SERVICE" -ErrorAction SilentlyContinue
+    } catch {
+        & net localgroup "Event Log Readers" "NT AUTHORITY\LOCAL SERVICE" /add 2>&1 | Out-Null
+    }
 
-    # Back up existing channel SDDLs before adding read-only ACEs where needed
     $sddlBackup = @{}
     if (Test-Path $script:SddlBackupFile) {
         try {
@@ -133,21 +188,10 @@ try {
 
     foreach ($ch in $cfg.channels) {
         $info = Get-ChannelSddl -Channel $ch
-        if (-not $info.Exists) {
-            Write-Host ""
-            Write-Host "ERROR: Required Windows event channel '$ch' was NOT found on this VM." -ForegroundColor Red
-            if ($ch -like "*Sysmon*") {
-                Write-Host "Install Sysmon first (see lab\setup-windows-vm.ps1) before installing SOC Prime Sensor." -ForegroundColor Yellow
-            }
-            exit 1
-        }
-
         if (-not $sddlBackup.ContainsKey($ch)) {
             $sddlBackup[$ch] = $info.ChannelAccess
         }
 
-        # Apply explicit read-only (0x1) ACE for LOCAL SERVICE ONLY on channels with explicit DACL
-        # (Wait: preserve default Security log SDDL unless verification fails below; Sysmon needs S-1-5-19/ER)
         if ($ch -ne "Security" -and -not [string]::IsNullOrWhiteSpace($info.ChannelAccess) -and ($info.ChannelAccess -match 'D:')) {
             $updated = Add-ReadOnlyLocalServiceAceToSddl -Sddl $info.ChannelAccess
             if ($updated.Modified) {
@@ -158,11 +202,9 @@ try {
     }
     Write-AtomicUtf8Json -Path $script:SddlBackupFile -Object $sddlBackup
 
-    # Provision DPAPI token + verify every channel AS NT AUTHORITY\LOCAL SERVICE
-    $verifyScript = Join-Path $PSScriptRoot "verify-permissions.ps1"
-    & $verifyScript -ConfigPath $script:ConfigFile -TokenStagingPath $stagingTokenPath
+    $validateScript = Join-Path $PSScriptRoot "validate.ps1"
+    & $validateScript -ConfigPath $script:ConfigFile -TokenStagingPath $stagingTokenPath
     if ($LASTEXITCODE -ne 0) {
-        # Check whether Security failed specifically due to fresh Event Log Readers membership not active yet
         $permData = if (Test-Path $script:PermCheckFile) { Get-Content $script:PermCheckFile -Raw | ConvertFrom-Json } else { $null }
         $secBlockedOnly = $false
         if ($permData -and $permData.token_ok) {
@@ -174,7 +216,7 @@ try {
 
         if ($secBlockedOnly) {
             Write-Host ""
-            Write-Host "Security log read failed as LOCAL SERVICE (often happens right after joining Event Log Readers until reboot, OR if custom SDDL lacks S-1-5-19)." -ForegroundColor Yellow
+            Write-Host "Security log read failed as LOCAL SERVICE (Windows often requires a reboot for Event Log Readers group membership, OR an explicit read-only SDDL ACE)." -ForegroundColor Yellow
             $grantSecRo = Read-Host "Grant strictly READ-ONLY (0x1) access on 'Security' to NT AUTHORITY\LOCAL SERVICE (S-1-5-19) via wevtutil? [y/N]"
             if ($grantSecRo -match '^(?i)y(es)?$') {
                 $secInfo = Get-ChannelSddl -Channel "Security"
@@ -183,16 +225,16 @@ try {
                     if ($secUpd.Modified) {
                         & wevtutil sl "Security" "/ca:$($secUpd.NewSddl)" | Out-Null
                     }
-                    & $verifyScript -ConfigPath $script:ConfigFile
+                    & $validateScript -ConfigPath $script:ConfigFile
                     if ($LASTEXITCODE -ne 0) {
-                        Write-Host "ERROR: Security log still unreadable as LOCAL SERVICE after read-only ACE update." -ForegroundColor Red
+                        Write-Host "ERROR: Security log still unreadable as LOCAL SERVICE." -ForegroundColor Red
                         exit 1
                     }
                 } else {
                     exit 1
                 }
             } else {
-                Write-Host "Installation halted cleanly. Reboot Windows so 'Event Log Readers' group membership applies to LOCAL SERVICE, then re-run installer." -ForegroundColor Yellow
+                Write-Host "Installation halted cleanly. Reboot Windows so Event Log Readers membership applies, then re-run INSTALL-AND-START.bat." -ForegroundColor Yellow
                 exit 1
             }
         } else {
@@ -204,7 +246,7 @@ try {
     Remove-FileSecurely -Path $stagingTokenPath
 }
 
-Write-Host "[6/7] Initializing checkpoints & authenticating test heartbeat as LOCAL SERVICE..." -ForegroundColor Cyan
+Write-Host "[6/7] Initializing checkpoints & verifying authenticated heartbeat as LOCAL SERVICE..." -ForegroundColor Cyan
 if (!(Test-Path $script:CheckpointFile)) {
     $initCp = @{}
     foreach ($ch in $cfg.channels) {
@@ -223,7 +265,6 @@ if (!(Test-Path $script:CheckpointFile)) {
 }
 Set-SocPrimeDirectoryAcls
 
-# Run one-shot authenticated heartbeat test AS NT AUTHORITY\LOCAL SERVICE
 $collectorScript = Join-Path $script:CollectorDir "windows_collector.ps1"
 $hbProbeTask = "SOCPrimeSensorAuthTest"
 try { Unregister-ScheduledTask -TaskName $hbProbeTask -Confirm:$false -ErrorAction SilentlyContinue } catch {}
@@ -247,7 +288,7 @@ try { Unregister-ScheduledTask -TaskName $hbProbeTask -Confirm:$false -ErrorActi
 
 if ($hbExit -eq 2) {
     Write-Host "ERROR: Collector authentication rejected (HTTP 401/403)." -ForegroundColor Red
-    Write-Host "Verify your token matches SOC_PRIME_COLLECTOR_TOKEN in Kali .env and re-run installation." -ForegroundColor Yellow
+    Write-Host "Verify your token matches SOC_PRIME_COLLECTOR_TOKEN in Kali .env and re-run INSTALL-AND-START.bat." -ForegroundColor Yellow
     exit 1
 } elseif ($hbExit -ne 0) {
     Write-Host "ERROR: Heartbeat test failed under LOCAL SERVICE (task exit code: $hbExit)." -ForegroundColor Red
@@ -280,7 +321,6 @@ if ($triggers.Count -gt 0) {
     Register-ScheduledTask -TaskName $script:TaskName -Action $mainAction -Principal $mainPrincipal -Settings $mainSettings -Description "SOC Prime Least-Privilege Windows Telemetry Sensor (manual start)" -Force | Out-Null
 }
 
-# Attempt to apply scoped Task SDDL via Schedule.Service COM API so interactive user can Start/Stop without repeated UAC
 try {
     $currentUserSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
     $taskXml = Export-ScheduledTask -TaskName $script:TaskName
@@ -288,7 +328,6 @@ try {
     $sched = New-Object -ComObject "Schedule.Service"
     $sched.Connect()
     $rootFolder = $sched.GetFolder("\")
-    # 6 = TASK_CREATE_OR_UPDATE, 5 = TASK_LOGON_SERVICE_ACCOUNT
     $rootFolder.RegisterTaskDefinition($script:TaskName, $taskXml, 6, $script:ServiceUser, $null, 5, $taskSddl) | Out-Null
     Write-Host "  -> Scoped task control SDDL applied for current user ($currentUserSid)." -ForegroundColor Gray
 } catch {
@@ -306,11 +345,15 @@ Write-Host "====================================================================
 Write-Host "  Execution Identity : NT AUTHORITY\LOCAL SERVICE (Least Privilege)"
 Write-Host "  Task Name          : $($script:TaskName) (State: $($runningTask.State))"
 Write-Host "  Backend Target     : $($cfg.backend_url)"
+Write-Host "  Active Channels    : $($cfg.channels -join ', ')"
+if ($unavailableChannels.Count -gt 0) {
+    Write-Host "  Unavailable        : $($unavailableChannels -join ', ') (NOT collected)" -ForegroundColor Yellow
+}
 Write-Host "  DPAPI Token File   : $($script:TokenFile)"
 Write-Host "  Status Snapshot    : $($script:StatusFile)"
 Write-Host "  Operational Log    : $($script:LogFile)"
 Write-Host ""
-Write-Host "Collector runs quietly in the background (no terminal window)." -ForegroundColor Cyan
-Write-Host "Use Status-SOCPrime.bat / Start-SOCPrime.bat / Stop-SOCPrime.bat to manage." -ForegroundColor Gray
+Write-Host "Collector runs quietly in the background (no desktop terminal)." -ForegroundColor Cyan
+Write-Host "Manage anytime with MONITOR-STATUS.bat / START-MONITORING.bat / STOP-MONITORING.bat." -ForegroundColor Gray
 Write-Host ""
 exit 0

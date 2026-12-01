@@ -199,7 +199,7 @@ function Load-CollectorToken {
     param([string]$TokenFilePath)
 
     if (!(Test-Path $TokenFilePath)) {
-        throw "Token file not found at '$TokenFilePath'. Please run Install-and-Start-SOCPrime.bat first."
+        throw "Token file not found at '$TokenFilePath'. Please run INSTALL-AND-START.bat first."
     }
 
     $rawContent = (Get-Content -Path $TokenFilePath -Raw -Encoding UTF8 -ErrorAction Stop).Trim()

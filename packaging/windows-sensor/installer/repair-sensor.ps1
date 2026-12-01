@@ -17,15 +17,15 @@ if (-not (Test-IsAdministrator)) {
 
 Write-Host "=== Repairing SOC Prime Windows Sensor ===" -ForegroundColor Cyan
 if (!(Test-Path $script:ConfigFile)) {
-    Write-Host "ERROR: Existing configuration not found at $($script:ConfigFile). Run Install-and-Start-SOCPrime.bat." -ForegroundColor Red
+    Write-Host "ERROR: Existing configuration not found at $($script:ConfigFile). Run INSTALL-AND-START.bat." -ForegroundColor Red
     exit 1
 }
 
 try { Stop-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue } catch {}
 Set-SocPrimeDirectoryAcls
 
-$verifyScript = Join-Path $PSScriptRoot "verify-permissions.ps1"
-& $verifyScript -ConfigPath $script:ConfigFile
+$validateScript = Join-Path $PSScriptRoot "validate.ps1"
+& $validateScript -ConfigPath $script:ConfigFile
 if ($LASTEXITCODE -ne 0) {
     Write-Host "ERROR: Channel permission repair verification failed." -ForegroundColor Red
     exit 1

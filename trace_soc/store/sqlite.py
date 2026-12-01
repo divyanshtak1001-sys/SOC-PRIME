@@ -12,11 +12,13 @@ import base64
 import hashlib
 import json
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import (
+    String,
     and_,
+    cast,
     create_engine,
     func,
     or_,
@@ -36,7 +38,12 @@ from trace_soc.schema import (
     CollectorNotice,
     CollectorResourceUsage,
     CollectorStatusResponse,
+    EventChannelCount,
     EventFilter,
+    EventHostCount,
+    EventIdCount,
+    EventSummaryResponse,
+    EventTimeBucket,
     NormalizedEvent,
     QuarantinedEvent,
 )
@@ -253,6 +260,11 @@ class SqliteEventStore(EventStore):
                 return None
             return self._to_schema(model)
 
+    @staticmethod
+    def _escape_like(term: str) -> str:
+        """Escape SQL LIKE wildcard characters to prevent wildcard injection."""
+        return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     def _apply_filters(self, query: Any, filters: EventFilter) -> Any:
         """Apply EventFilter criteria to a SQLAlchemy query."""
         if filters.host:
@@ -271,6 +283,27 @@ class SqliteEventStore(EventStore):
             query = query.where(EventModel.event_time_utc >= filters.start_time.astimezone(UTC))
         if filters.end_time:
             query = query.where(EventModel.event_time_utc <= filters.end_time.astimezone(UTC))
+        if filters.process:
+            pat = f"%{self._escape_like(filters.process.strip())}%"
+            query = query.where(
+                or_(
+                    cast(EventModel.data, String).ilike(pat, escape="\\"),
+                    EventModel.raw.ilike(pat, escape="\\"),
+                )
+            )
+        if filters.search:
+            pat = f"%{self._escape_like(filters.search.strip())}%"
+            query = query.where(
+                or_(
+                    EventModel.host.ilike(pat, escape="\\"),
+                    EventModel.channel.ilike(pat, escape="\\"),
+                    EventModel.provider.ilike(pat, escape="\\"),
+                    EventModel.sid.ilike(pat, escape="\\"),
+                    cast(EventModel.event_id, String).ilike(pat, escape="\\"),
+                    cast(EventModel.data, String).ilike(pat, escape="\\"),
+                    EventModel.raw.ilike(pat, escape="\\"),
+                )
+            )
         return query
 
     def search(
@@ -368,6 +401,113 @@ class SqliteEventStore(EventStore):
                 stmt = self._apply_filters(stmt, filters)
             result = session.execute(stmt).scalar()
             return int(result or 0)
+
+    def iter_ingested_after(
+        self,
+        since_utc: datetime | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> list[tuple[int, NormalizedEvent]]:
+        """Return newly ingested (row_id, event) pairs ordered by autoincrement id."""
+        capped = max(1, min(limit, 500))
+        with self.session_factory() as session:
+            stmt = select(EventModel).where(EventModel.id > after_id)
+            if after_id <= 0 and since_utc is not None:
+                stmt = stmt.where(EventModel.ingested_at_utc >= since_utc.astimezone(UTC))
+            stmt = stmt.order_by(EventModel.id.asc()).limit(capped)
+            rows = session.execute(stmt).scalars().all()
+            return [(r.id, self._to_schema(r)) for r in rows]
+
+    def get_event_summary(self, recent_minutes: int = 15) -> EventSummaryResponse:
+        """Compute real telemetry counts and distributions directly from SQLite."""
+        now = now_utc()
+        recent_cutoff = now - timedelta(minutes=max(1, recent_minutes))
+        hour_cutoff = now - timedelta(hours=1)
+        day_cutoff = now - timedelta(hours=24)
+
+        with self.session_factory() as session:
+            total_events = int(session.execute(select(func.count(EventModel.id))).scalar() or 0)
+            recent_15m = int(
+                session.execute(
+                    select(func.count(EventModel.id)).where(
+                        EventModel.ingested_at_utc >= recent_cutoff
+                    )
+                ).scalar()
+                or 0
+            )
+            recent_1h = int(
+                session.execute(
+                    select(func.count(EventModel.id)).where(
+                        EventModel.ingested_at_utc >= hour_cutoff
+                    )
+                ).scalar()
+                or 0
+            )
+            quarantined_count = int(
+                session.execute(select(func.count(QuarantinedEventModel.id))).scalar() or 0
+            )
+
+            latest_evt_time = session.execute(select(func.max(EventModel.event_time_utc))).scalar()
+            latest_ingested = session.execute(select(func.max(EventModel.ingested_at_utc))).scalar()
+
+            if latest_evt_time is not None and latest_evt_time.tzinfo is None:
+                latest_evt_time = latest_evt_time.replace(tzinfo=UTC)
+            if latest_ingested is not None and latest_ingested.tzinfo is None:
+                latest_ingested = latest_ingested.replace(tzinfo=UTC)
+
+            ch_rows = session.execute(
+                select(EventModel.channel, func.count(EventModel.id))
+                .group_by(EventModel.channel)
+                .order_by(func.count(EventModel.id).desc())
+                .limit(20)
+            ).all()
+            channels = [EventChannelCount(channel=str(c), count=int(n)) for c, n in ch_rows]
+
+            eid_rows = session.execute(
+                select(EventModel.event_id, func.count(EventModel.id))
+                .group_by(EventModel.event_id)
+                .order_by(func.count(EventModel.id).desc())
+                .limit(10)
+            ).all()
+            top_event_ids = [EventIdCount(event_id=int(e), count=int(n)) for e, n in eid_rows]
+
+            host_rows = session.execute(
+                select(EventModel.host, func.count(EventModel.id))
+                .group_by(EventModel.host)
+                .order_by(func.count(EventModel.id).desc())
+                .limit(10)
+            ).all()
+            active_hosts = [EventHostCount(host=str(h), count=int(n)) for h, n in host_rows]
+
+            # Bucket event_time_utc in the last 24h by hour in Python (SQLite & Postgres portable)
+            recent_times = (
+                session.execute(
+                    select(EventModel.event_time_utc).where(EventModel.event_time_utc >= day_cutoff)
+                )
+                .scalars()
+                .all()
+            )
+            bucket_counts: dict[datetime, int] = {}
+            for ts in recent_times:
+                dt_utc = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+                hour_dt = dt_utc.replace(minute=0, second=0, microsecond=0)
+                bucket_counts[hour_dt] = bucket_counts.get(hour_dt, 0) + 1
+            hourly_volume = [
+                EventTimeBucket(bucket_utc=b, count=cnt) for b, cnt in sorted(bucket_counts.items())
+            ]
+
+            return EventSummaryResponse(
+                total_events=total_events,
+                recent_15m_events=recent_15m,
+                recent_1h_events=recent_1h,
+                quarantined_count=quarantined_count,
+                latest_event_time_utc=latest_evt_time,
+                latest_ingested_at_utc=latest_ingested,
+                channels=channels,
+                top_event_ids=top_event_ids,
+                active_hosts=active_hosts,
+                hourly_volume=hourly_volume,
+            )
 
     def close(self) -> None:
         """Dispose the SQLAlchemy engine."""

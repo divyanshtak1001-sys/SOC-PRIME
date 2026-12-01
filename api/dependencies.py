@@ -100,6 +100,7 @@ class RateLimiter:
 
 
 _ingest_rate_limiter = RateLimiter(requests_per_minute=60)
+_api_rate_limiter = RateLimiter(requests_per_minute=120)
 
 
 def get_ingest_rate_limiter(
@@ -110,3 +111,13 @@ def get_ingest_rate_limiter(
     if _ingest_rate_limiter.requests_per_minute != settings.rate_limit_ingest:
         _ingest_rate_limiter = RateLimiter(requests_per_minute=settings.rate_limit_ingest)
     return _ingest_rate_limiter
+
+
+def get_api_rate_limiter(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> RateLimiter:
+    """Rate limiter for control-plane read/query endpoints."""
+    global _api_rate_limiter
+    if _api_rate_limiter.requests_per_minute != settings.rate_limit_api:
+        _api_rate_limiter = RateLimiter(requests_per_minute=settings.rate_limit_api)
+    return _api_rate_limiter

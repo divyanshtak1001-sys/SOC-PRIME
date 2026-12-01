@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build reproducible SOC-Prime-Windows-Sensor.zip from single-source repo files.
 
-- Syncs collector/windows_collector.ps1 and collector/config.example.json from repo collector/
+- Syncs collector/windows_collector.ps1 and config/config.example.json from repo collector/
 - Enforces CRLF (\r\n) line endings on all .bat launcher files for Windows cmd.exe compatibility
 - Computes SHA256SUMS.txt covering every file inside SOC-Prime-Windows-Sensor/
 - Writes SOC-Prime-Windows-Sensor.zip and SOC-Prime-Windows-Sensor.zip.sha256 at repo root
@@ -24,33 +24,33 @@ OUT_ZIP = ROOT / "SOC-Prime-Windows-Sensor.zip"
 OUT_ZIP_SHA = ROOT / "SOC-Prime-Windows-Sensor.zip.sha256"
 TOP_DIR = "SOC-Prime-Windows-Sensor"
 
-# Single source of truth files copied from repo collector/ into packaged collector/
-COLLECTOR_SYNC_FILES = [
-    "windows_collector.ps1",
-    "config.example.json",
-]
+# Single source of truth sync map: repo collector/<src> -> packaging/windows-sensor/<dst>
+COLLECTOR_SYNC_MAP = {
+    "windows_collector.ps1": "collector/windows_collector.ps1",
+    "config.example.json": "config/config.example.json",
+}
 
 REQUIRED_PACKAGE_PATHS = [
-    "Install-and-Start-SOCPrime.bat",
-    "Start-SOCPrime.bat",
-    "Stop-SOCPrime.bat",
-    "Status-SOCPrime.bat",
-    "Uninstall-SOCPrime.bat",
+    "INSTALL-AND-START.bat",
+    "START-MONITORING.bat",
+    "STOP-MONITORING.bat",
+    "MONITOR-STATUS.bat",
+    "UNINSTALL.bat",
+    "installer/install.ps1",
+    "installer/validate.ps1",
     "installer/common.ps1",
     "installer/setup-wizard.ps1",
-    "installer/verify-permissions.ps1",
-    "installer/install-sensor.ps1",
     "installer/start-sensor.ps1",
     "installer/stop-sensor.ps1",
     "installer/status-sensor.ps1",
     "installer/repair-sensor.ps1",
     "installer/uninstall-sensor.ps1",
     "collector/windows_collector.ps1",
-    "collector/config.example.json",
     "collector/version.json",
-    "config/defaults.json",
+    "collector/supporting_modules/SOCPrime.SensorUtils.psm1",
+    "config/config.example.json",
     "logs/.gitkeep",
-    "README-WINDOWS.md",
+    "README.md",
     "LICENSES.md",
 ]
 
@@ -72,14 +72,14 @@ def build_package(output_zip: Path = OUT_ZIP, output_sha: Path = OUT_ZIP_SHA) ->
     if not PKG_SRC.is_dir():
         raise FileNotFoundError(f"Package template directory missing: {PKG_SRC}")
 
-    # Keep packaging/windows-sensor/collector synced with repo collector/
-    pkg_collector_dir = PKG_SRC / "collector"
-    pkg_collector_dir.mkdir(parents=True, exist_ok=True)
-    for fname in COLLECTOR_SYNC_FILES:
-        src = COLLECTOR_SRC / fname
+    # Sync single-source collector files cleanly
+    for src_name, dst_rel in COLLECTOR_SYNC_MAP.items():
+        src = COLLECTOR_SRC / src_name
         if not src.is_file():
             raise FileNotFoundError(f"Collector source file missing: {src}")
-        shutil.copy2(src, pkg_collector_dir / fname)
+        dst = PKG_SRC / dst_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
     with tempfile.TemporaryDirectory() as tmp_str:
         stage_dir = Path(tmp_str) / TOP_DIR
@@ -107,7 +107,6 @@ def build_package(output_zip: Path = OUT_ZIP, output_sha: Path = OUT_ZIP_SHA) ->
         sums_file = stage_dir / "SHA256SUMS.txt"
         sums_file.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
 
-        # Write deterministic ZIP
         if output_zip.exists():
             output_zip.unlink()
 

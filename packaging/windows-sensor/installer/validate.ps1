@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Runs a low-privilege verification task as NT AUTHORITY\LOCAL SERVICE to verify
-    real DPAPI token decryption and read-only access to every enabled Windows channel.
+    Validates DPAPI token decryption, NT AUTHORITY\LOCAL SERVICE channel read access,
+    Windows 10 Home Build 19045 telemetry readiness, and server connectivity.
 
 .NOTES
-    Never uses NT AUTHORITY\SYSTEM. Returns 0 ONLY when every channel is readable
-    and token decrypts under NT AUTHORITY\LOCAL SERVICE.
+    Never uses NT AUTHORITY\SYSTEM. Returns exit code 0 ONLY if token decrypts
+    and EVERY enabled channel in config.json is readable by LOCAL SERVICE.
 #>
 
 [CmdletBinding()]
@@ -21,7 +21,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
 if (-not (Test-IsAdministrator)) {
-    Write-Host "ERROR: verify-permissions.ps1 must run elevated." -ForegroundColor Red
+    Write-Host "ERROR: validate.ps1 must run elevated." -ForegroundColor Red
     exit 1
 }
 
@@ -31,7 +31,16 @@ if (!(Test-Path $collectorScript)) {
     exit 1
 }
 
-# Remove stale report and stale probe task
+# Report Windows edition/build clearly (Windows 10 Home Build 19045 compatibility check)
+$cv = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+if ($cv) {
+    Write-Host "  Host OS: $($cv.ProductName) (Edition=$($cv.EditionID), Build=$($cv.CurrentBuild))" -ForegroundColor Gray
+}
+if ($PSVersionTable.PSVersion.Major -lt 5) {
+    Write-Host "ERROR: Windows PowerShell 5.1 or later is required." -ForegroundColor Red
+    exit 1
+}
+
 if (Test-Path $script:PermCheckFile) {
     Remove-Item -Path $script:PermCheckFile -Force -ErrorAction SilentlyContinue
 }
@@ -68,7 +77,7 @@ if (-not [string]::IsNullOrWhiteSpace($StagingPath) -and (Test-Path $StagingPath
             $plainBytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
         )
     } catch {
-        # Fallback ONLY to LocalMachine DPAPI (still NTFS-locked to LOCAL SERVICE + Admins)
+        # Fallback ONLY to LocalMachine DPAPI (NTFS-locked to LOCAL SERVICE + Admins)
         $scopeName = "LocalMachine"
         $cipherBytes = [System.Security.Cryptography.ProtectedData]::Protect(
             $plainBytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::LocalMachine
@@ -97,8 +106,6 @@ exit $LASTEXITCODE
 
 [System.IO.File]::WriteAllText($bootstrapScript, $bootstrapCode, [System.Text.Encoding]::UTF8)
 
-# Grant LOCAL SERVICE temporary Modify right on collector.token.dpapi target ONLY during bootstrap,
-# then re-lock config directory to Read-Only afterwards!
 if (-not [string]::IsNullOrWhiteSpace($TokenStagingPath)) {
     & icacls $script:ConfigDir /grant "NT AUTHORITY\LOCAL SERVICE:(M)" | Out-Null
 }
@@ -127,7 +134,6 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($TokenStagingPath)) {
         Remove-FileSecurely -Path $TokenStagingPath
     }
-    # Re-lock ConfigDir so LOCAL SERVICE has Read-Only access
     Set-SocPrimeDirectoryAcls
 }
 
@@ -150,14 +156,24 @@ foreach ($ch in $check.channels) {
     }
 }
 
+# Advisory telemetry readiness checks (read-only inspection)
+$cmdAudit = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit" -Name "ProcessCreationIncludeCmdLine_Enabled" -ErrorAction SilentlyContinue
+$sbAudit = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" -Name "EnableScriptBlockLogging" -ErrorAction SilentlyContinue
+if (-not $cmdAudit -or $cmdAudit.ProcessCreationIncludeCmdLine_Enabled -ne 1) {
+    Write-Host "  [NOTE] Event 4688 CommandLine auditing is not enabled yet (see lab\setup-windows-vm.ps1)." -ForegroundColor Yellow
+}
+if (-not $sbAudit -or $sbAudit.EnableScriptBlockLogging -ne 1) {
+    Write-Host "  [NOTE] PowerShell 4104 ScriptBlock logging is not enabled yet (see lab\setup-windows-vm.ps1)." -ForegroundColor Yellow
+}
+
 if (-not ($check.token_ok -and $check.all_readable)) {
     Write-Host ""
     Write-Host "ERROR: Least-privilege permission check FAILED." -ForegroundColor Red
     Write-Host "Policy forbids silently escalating to NT AUTHORITY\SYSTEM." -ForegroundColor Yellow
     Write-Host "Remediation guidance:" -ForegroundColor Yellow
-    Write-Host "  1. If 'Access is denied' on Security/Sysmon after adding LOCAL SERVICE to Event Log Readers," -ForegroundColor Gray
-    Write-Host "     Windows may require a reboot or explicit channel read-only SDDL '(A;;0x1;;;S-1-5-19)'." -ForegroundColor Gray
-    Write-Host "  2. If Sysmon channel was not found, install Sysmon first (see lab\setup-windows-vm.ps1)." -ForegroundColor Gray
+    Write-Host "  1. If 'Access is denied' on Security/Sysmon after joining Event Log Readers," -ForegroundColor Gray
+    Write-Host "     Windows 10 may require a reboot or explicit read-only SDDL '(A;;0x1;;;S-1-5-19)'." -ForegroundColor Gray
+    Write-Host "  2. Verify channel exists with: wevtutil gl <ChannelName>" -ForegroundColor Gray
     exit 1
 }
 

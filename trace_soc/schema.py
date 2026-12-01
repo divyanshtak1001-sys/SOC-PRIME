@@ -192,9 +192,62 @@ class EventFilter(BaseModel):
     event_id: int | None = None
     sid: str | None = None
     source: str | None = None
+    process: str | None = None
+    search: str | None = None
     start_time: datetime | None = None
     end_time: datetime | None = None
     ingest_batch_id: str | None = None
+
+
+class EventSearchResponse(BaseModel):
+    """Paginated event query response returned by GET /api/v1/events."""
+
+    events: list[NormalizedEvent]
+    next_cursor: str | None = None
+    total_matching: int = Field(ge=0)
+
+
+class EventChannelCount(BaseModel):
+    """Per-channel event volume metric."""
+
+    channel: str
+    count: int = Field(ge=0)
+
+
+class EventIdCount(BaseModel):
+    """Per-EventID volume metric."""
+
+    event_id: int
+    count: int = Field(ge=0)
+
+
+class EventHostCount(BaseModel):
+    """Per-host event volume metric."""
+
+    host: str
+    count: int = Field(ge=0)
+
+
+class EventTimeBucket(BaseModel):
+    """Hourly bucketed event count derived from stored event_time_utc."""
+
+    bucket_utc: datetime
+    count: int = Field(ge=0)
+
+
+class EventSummaryResponse(BaseModel):
+    """Real backend telemetry summary returned by GET /api/v1/events/summary."""
+
+    total_events: int = Field(ge=0)
+    recent_15m_events: int = Field(ge=0)
+    recent_1h_events: int = Field(ge=0)
+    quarantined_count: int = Field(ge=0)
+    latest_event_time_utc: datetime | None = None
+    latest_ingested_at_utc: datetime | None = None
+    channels: list[EventChannelCount] = Field(default_factory=list)
+    top_event_ids: list[EventIdCount] = Field(default_factory=list)
+    active_hosts: list[EventHostCount] = Field(default_factory=list)
+    hourly_volume: list[EventTimeBucket] = Field(default_factory=list)
 
 
 class BatchIngestRequest(BaseModel):

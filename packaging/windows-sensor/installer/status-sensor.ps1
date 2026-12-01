@@ -44,6 +44,9 @@ function Show-SensorStatus {
     $tlsPin = if ($pubData -and $pubData.tls_pinned_sha256) { $pubData.tls_pinned_sha256 } else { "" }
 
     Write-Host "Process Running     : $(if ($procRunning) { 'YES (background Session 0)' } else { 'NO' })" -ForegroundColor $(if ($procRunning) { 'Green' } else { 'Yellow' })
+    if ($pubData -and $pubData.unavailable_channels -and @($pubData.unavailable_channels).Count -gt 0) {
+        Write-Host "Unavailable Channels: $($pubData.unavailable_channels -join ', ') (NOT installed/collected)" -ForegroundColor Yellow
+    }
     if ($statusData) {
         Write-Host "Collector ID        : $($statusData.collector_id) (PID: $($statusData.pid))"
         Write-Host "Identity            : $($statusData.identity)"
