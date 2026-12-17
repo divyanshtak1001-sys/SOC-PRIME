@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Repairs SOC Prime Windows Sensor ACLs, permissions, and restarts the task
     while preserving checkpoints, token, and logs.

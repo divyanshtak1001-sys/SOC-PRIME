@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Validates DPAPI token decryption, NT AUTHORITY\LOCAL SERVICE channel read access,
     Windows 10 Home Build 19045 telemetry readiness, and server connectivity.
@@ -50,6 +50,8 @@ try {
 
 # Temporary helper executed AS NT AUTHORITY\LOCAL SERVICE
 $bootstrapScript = Join-Path $script:CollectorDir "_ls_bootstrap.ps1"
+$bootstrapLog = Join-Path $script:LogsDir "perm_check_bootstrap.log"
+Remove-Item -Path $bootstrapLog -Force -ErrorAction SilentlyContinue
 
 $bootstrapCode = @'
 param(
@@ -57,10 +59,12 @@ param(
     [string]$CollectorScript,
     [string]$VerifyOutPath,
     [string]$TokenOutPath,
-    [string]$StagingPath
+    [string]$StagingPath,
+    [string]$DiagnosticPath
 )
 $ErrorActionPreference = "Stop"
 
+try {
 if (-not [string]::IsNullOrWhiteSpace($StagingPath) -and (Test-Path $StagingPath)) {
     Add-Type -AssemblyName System.Security
     $rawTok = (Get-Content -Path $StagingPath -Raw -Encoding UTF8).Trim()
@@ -101,17 +105,31 @@ if (-not [string]::IsNullOrWhiteSpace($StagingPath) -and (Test-Path $StagingPath
 }
 
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $CollectorScript -ConfigFile $ConfigPath -VerifyChannelsOnly -VerifyOutputPath $VerifyOutPath
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) {
+    throw "Collector channel verification exited with code $LASTEXITCODE."
+}
+} catch {
+    try {
+        $detail = "[{0}] {1}: {2}" -f (Get-Date).ToUniversalTime().ToString("o"), $_.Exception.GetType().Name, $_.Exception.Message
+        [System.IO.File]::AppendAllText($DiagnosticPath, $detail + [Environment]::NewLine, [System.Text.Encoding]::UTF8)
+    } catch {}
+    exit 1
+}
 '@
 
 [System.IO.File]::WriteAllText($bootstrapScript, $bootstrapCode, [System.Text.Encoding]::UTF8)
 
-if (-not [string]::IsNullOrWhiteSpace($TokenStagingPath)) {
-    & icacls $script:ConfigDir /grant "NT AUTHORITY\LOCAL SERVICE:(M)" | Out-Null
-}
-
+$probeStartError = $null
+$probeLastTaskResult = $null
 try {
-    $argList = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$bootstrapScript`" -ConfigPath `"$ConfigPath`" -CollectorScript `"$collectorScript`" -VerifyOutPath `"$($script:PermCheckFile)`" -TokenOutPath `"$($script:TokenFile)`" -StagingPath `"$TokenStagingPath`""
+    if (-not [string]::IsNullOrWhiteSpace($TokenStagingPath)) {
+        & icacls $script:ConfigDir /grant "NT AUTHORITY\LOCAL SERVICE:(OI)(CI)(M)" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not grant temporary access for LOCAL SERVICE to write the DPAPI token file."
+        }
+    }
+
+    $argList = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$bootstrapScript`" -ConfigPath `"$ConfigPath`" -CollectorScript `"$collectorScript`" -VerifyOutPath `"$($script:PermCheckFile)`" -TokenOutPath `"$($script:TokenFile)`" -StagingPath `"$TokenStagingPath`" -DiagnosticPath `"$bootstrapLog`""
 
     $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argList -WorkingDirectory $script:CollectorDir
     $principal = New-ScheduledTaskPrincipal -UserId $script:ServiceUser -LogonType ServiceAccount -RunLevel Limited
@@ -128,7 +146,13 @@ try {
             if (Test-Path $script:PermCheckFile) { break }
         }
     }
+} catch {
+    $probeStartError = $_.Exception.Message
 } finally {
+    try {
+        $probeInfo = Get-ScheduledTaskInfo -TaskName $script:ProbeTaskName -ErrorAction Stop
+        $probeLastTaskResult = [int]$probeInfo.LastTaskResult
+    } catch {}
     try { Unregister-ScheduledTask -TaskName $script:ProbeTaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
     Remove-Item -Path $bootstrapScript -Force -ErrorAction SilentlyContinue
     if (-not [string]::IsNullOrWhiteSpace($TokenStagingPath)) {
@@ -138,7 +162,14 @@ try {
 }
 
 if (!(Test-Path $script:PermCheckFile)) {
-    Write-Host "ERROR: Least-privilege verification task ($($script:ServiceUser)) failed to emit perm_check.json." -ForegroundColor Red
+    $diagnostics = @()
+    if ($probeStartError) { $diagnostics += "task error: $probeStartError" }
+    if ($null -ne $probeLastTaskResult) { $diagnostics += "last task result: $probeLastTaskResult" }
+    if (Test-Path $bootstrapLog) {
+        $diagnostics += (Get-Content -Path $bootstrapLog -Tail 5 -ErrorAction SilentlyContinue) -join " "
+    }
+    $detail = if ($diagnostics.Count -gt 0) { " ($($diagnostics -join '; '))" } else { "" }
+    Write-Host "ERROR: Least-privilege verification task ($($script:ServiceUser)) failed to emit perm_check.json.$detail" -ForegroundColor Red
     exit 1
 }
 
@@ -159,10 +190,12 @@ foreach ($ch in $check.channels) {
 # Advisory telemetry readiness checks (read-only inspection)
 $cmdAudit = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit" -Name "ProcessCreationIncludeCmdLine_Enabled" -ErrorAction SilentlyContinue
 $sbAudit = Get-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" -Name "EnableScriptBlockLogging" -ErrorAction SilentlyContinue
-if (-not $cmdAudit -or $cmdAudit.ProcessCreationIncludeCmdLine_Enabled -ne 1) {
+$cmdAuditVal = Get-SafeConfigProperty -Object $cmdAudit -Name "ProcessCreationIncludeCmdLine_Enabled" -Default 0
+$sbAuditVal = Get-SafeConfigProperty -Object $sbAudit -Name "EnableScriptBlockLogging" -Default 0
+if ($cmdAuditVal -ne 1) {
     Write-Host "  [NOTE] Event 4688 CommandLine auditing is not enabled yet (see lab\setup-windows-vm.ps1)." -ForegroundColor Yellow
 }
-if (-not $sbAudit -or $sbAudit.EnableScriptBlockLogging -ne 1) {
+if ($sbAuditVal -ne 1) {
     Write-Host "  [NOTE] PowerShell 4104 ScriptBlock logging is not enabled yet (see lab\setup-windows-vm.ps1)." -ForegroundColor Yellow
 }
 
@@ -171,8 +204,8 @@ if (-not ($check.token_ok -and $check.all_readable)) {
     Write-Host "ERROR: Least-privilege permission check FAILED." -ForegroundColor Red
     Write-Host "Policy forbids silently escalating to NT AUTHORITY\SYSTEM." -ForegroundColor Yellow
     Write-Host "Remediation guidance:" -ForegroundColor Yellow
-    Write-Host "  1. If 'Access is denied' on Security/Sysmon after joining Event Log Readers," -ForegroundColor Gray
-    Write-Host "     Windows 10 may require a reboot or explicit read-only SDDL '(A;;0x1;;;S-1-5-19)'." -ForegroundColor Gray
+    Write-Host "  1. If 'Access is denied' on Security/Sysmon, inspect the scoped read-only channel SDDL." -ForegroundColor Gray
+    Write-Host "     Required access is limited to '(A;;0x1;;;S-1-5-19)' on configured channels." -ForegroundColor Gray
     Write-Host "  2. Verify channel exists with: wevtutil gl <ChannelName>" -ForegroundColor Gray
     exit 1
 }

@@ -1,0 +1,24 @@
+{
+  "backend_url": "https://127.0.0.1:8001",
+  "tls_pinned_sha256": "",
+  "token_file": "C:\\ProgramData\\SOCPrime\\config\\collector.token.dpapi",
+  "collector_id": "windows-host-sensor",
+  "batch_size": 50,
+  "poll_interval_seconds": 5,
+  "heartbeat_interval_seconds": 30,
+  "checkpoint_file": "C:\\ProgramData\\SOCPrime\\state\\checkpoints.json",
+  "log_file": "C:\\ProgramData\\SOCPrime\\logs\\collector.log",
+  "status_file": "C:\\ProgramData\\SOCPrime\\logs\\status.json",
+  "max_log_bytes": 5242880,
+  "channels": [
+    "Microsoft-Windows-Sysmon/Operational",
+    "Security",
+    "Application",
+    "Microsoft-Windows-PowerShell/Operational",
+    "Microsoft-Windows-DNS-Client/Operational",
+    "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall",
+    "System",
+    "Microsoft-Windows-TaskScheduler/Operational",
+    "Microsoft-Windows-Windows Defender/Operational"
+  ]
+}

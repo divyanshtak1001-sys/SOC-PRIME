@@ -8,14 +8,17 @@ All persistence queries go strictly through the EventStore interface.
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from api.dependencies import RateLimiter, get_api_rate_limiter, get_event_store
+from trace_soc.detect.engine import DetectionFinding, applicable_rule_ids, detect, rule_inventory
+from trace_soc.detect.enrichment import to_compact_event
 from trace_soc.schema import (
+    CompactEventSearchResponse,
     EventFilter,
     EventSearchResponse,
     EventSummaryResponse,
@@ -57,6 +60,110 @@ async def get_events_summary(
 
 
 @router.get(
+    "/detections",
+    response_model=list[DetectionFinding],
+    status_code=status.HTTP_200_OK,
+    summary="Evaluate checked-in Sigma rules and correlations against stored events",
+)
+async def get_detections(
+    request: Request,
+    response: Response,
+    store: Annotated[EventStore, Depends(get_event_store)],
+    limiter: Annotated[RateLimiter, Depends(get_api_rate_limiter)],
+    window_minutes: Annotated[int, Query(ge=1, le=1440)] = 60,
+    limit: Annotated[int, Query(ge=1, le=500)] = 500,
+) -> list[DetectionFinding]:
+    """Compute findings from genuine normalized events without mutating evidence."""
+    limiter.check(request)
+    now = datetime.now(UTC)
+    evaluation_start = now - timedelta(minutes=window_minutes)
+    filters = EventFilter(start_time=evaluation_start, end_time=now)
+    eligible = store.count(filters)
+    iterator = getattr(store, "iter_search", None)
+    if iterator is not None:
+        events = list(iterator(filters, batch_size=500, max_events=50_000))
+    else:
+        events = list(store.iter_time_range(evaluation_start, now, batch_size=500))
+    findings = detect(events)
+    response.headers["X-Events-Eligible"] = str(eligible)
+    response.headers["X-Events-Evaluated"] = str(len(events))
+    response.headers["X-Evaluation-Truncated"] = "true" if eligible > len(events) else "false"
+    response.headers["X-Rules-Executed"] = str(len(rule_inventory()))
+    response.headers["X-Applicable-Rules"] = str(len(applicable_rule_ids(events)))
+    response.headers["X-Findings-Total"] = str(len(findings))
+    return findings[:limit]
+
+
+def _parse_int_list(raw: str | None) -> list[int] | None:
+    if not raw or not raw.strip():
+        return None
+    items: list[int] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            try:
+                val = int(cleaned)
+                if val >= 0:
+                    items.append(val)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid integer in event_ids: '{cleaned}'",
+                ) from exc
+    return items or None
+
+
+def _parse_str_list(raw: str | None) -> list[str] | None:
+    if not raw or not raw.strip():
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
+
+
+def _build_event_filter(
+    *,
+    host: str | None = None,
+    host_contains: str | None = None,
+    channel: str | None = None,
+    channels: str | None = None,
+    provider: str | None = None,
+    event_id: int | None = None,
+    event_ids: str | None = None,
+    sid: str | None = None,
+    user: str | None = None,
+    source: str | None = None,
+    sources: str | None = None,
+    process: str | None = None,
+    ip: str | None = None,
+    domain: str | None = None,
+    file_hash: str | None = None,
+    search: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+) -> EventFilter:
+    return EventFilter(
+        host=host.strip() if host and host.strip() else None,
+        host_contains=host_contains.strip() if host_contains and host_contains.strip() else None,
+        channel=channel.strip() if channel and channel.strip() else None,
+        channels=_parse_str_list(channels),
+        provider=provider.strip() if provider and provider.strip() else None,
+        event_id=event_id,
+        event_ids=_parse_int_list(event_ids),
+        sid=sid.strip() if sid and sid.strip() else None,
+        user=user.strip() if user and user.strip() else None,
+        source=source.strip() if source and source.strip() else None,
+        sources=_parse_str_list(sources),
+        process=process.strip() if process and process.strip() else None,
+        ip=ip.strip() if ip and ip.strip() else None,
+        domain=domain.strip() if domain and domain.strip() else None,
+        file_hash=file_hash.strip() if file_hash and file_hash.strip() else None,
+        search=search.strip() if search and search.strip() else None,
+        start_time=_parse_optional_utc(start_time, "start_time"),
+        end_time=_parse_optional_utc(end_time, "end_time"),
+    )
+
+
+@router.get(
     "/events",
     response_model=EventSearchResponse,
     status_code=status.HTTP_200_OK,
@@ -67,30 +174,48 @@ async def list_events(
     store: Annotated[EventStore, Depends(get_event_store)],
     limiter: Annotated[RateLimiter, Depends(get_api_rate_limiter)],
     host: Annotated[str | None, Query(max_length=128)] = None,
+    host_contains: Annotated[str | None, Query(max_length=128)] = None,
     channel: Annotated[str | None, Query(max_length=128)] = None,
+    channels: Annotated[str | None, Query(max_length=512)] = None,
+    provider: Annotated[str | None, Query(max_length=128)] = None,
     event_id: Annotated[int | None, Query(ge=0)] = None,
+    event_ids: Annotated[str | None, Query(max_length=256)] = None,
     sid: Annotated[str | None, Query(max_length=128)] = None,
+    user: Annotated[str | None, Query(max_length=128)] = None,
     source: Annotated[str | None, Query(max_length=32)] = None,
+    sources: Annotated[str | None, Query(max_length=128)] = None,
     process: Annotated[str | None, Query(max_length=128)] = None,
+    ip: Annotated[str | None, Query(max_length=64)] = None,
+    domain: Annotated[str | None, Query(max_length=256)] = None,
+    file_hash: Annotated[str | None, Query(max_length=128)] = None,
     search: Annotated[str | None, Query(max_length=200)] = None,
     start_time: Annotated[str | None, Query(max_length=64)] = None,
     end_time: Annotated[str | None, Query(max_length=64)] = None,
     cursor: Annotated[str | None, Query(max_length=256)] = None,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> EventSearchResponse:
     """Query normalized events through EventStore with deterministic cursor pagination."""
     limiter.check(request)
 
-    filters = EventFilter(
-        host=host.strip() if host else None,
-        channel=channel.strip() if channel else None,
+    filters = _build_event_filter(
+        host=host,
+        host_contains=host_contains,
+        channel=channel,
+        channels=channels,
+        provider=provider,
         event_id=event_id,
-        sid=sid.strip() if sid else None,
-        source=source.strip() if source else None,
-        process=process.strip() if process else None,
-        search=search.strip() if search else None,
-        start_time=_parse_optional_utc(start_time, "start_time"),
-        end_time=_parse_optional_utc(end_time, "end_time"),
+        event_ids=event_ids,
+        sid=sid,
+        user=user,
+        source=source,
+        sources=sources,
+        process=process,
+        ip=ip,
+        domain=domain,
+        file_hash=file_hash,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
     )
 
     try:
@@ -106,6 +231,77 @@ async def list_events(
         events=events,
         next_cursor=next_cursor,
         total_matching=total_matching,
+    )
+
+
+@router.get(
+    "/events/compact",
+    response_model=CompactEventSearchResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Search stored events using lightweight rows (omitting raw XML) for fast collapsed streams",
+)
+async def list_events_compact(
+    request: Request,
+    store: Annotated[EventStore, Depends(get_event_store)],
+    limiter: Annotated[RateLimiter, Depends(get_api_rate_limiter)],
+    host: Annotated[str | None, Query(max_length=128)] = None,
+    host_contains: Annotated[str | None, Query(max_length=128)] = None,
+    channel: Annotated[str | None, Query(max_length=128)] = None,
+    channels: Annotated[str | None, Query(max_length=512)] = None,
+    provider: Annotated[str | None, Query(max_length=128)] = None,
+    event_id: Annotated[int | None, Query(ge=0)] = None,
+    event_ids: Annotated[str | None, Query(max_length=256)] = None,
+    sid: Annotated[str | None, Query(max_length=128)] = None,
+    user: Annotated[str | None, Query(max_length=128)] = None,
+    source: Annotated[str | None, Query(max_length=32)] = None,
+    sources: Annotated[str | None, Query(max_length=128)] = None,
+    process: Annotated[str | None, Query(max_length=128)] = None,
+    ip: Annotated[str | None, Query(max_length=64)] = None,
+    domain: Annotated[str | None, Query(max_length=256)] = None,
+    file_hash: Annotated[str | None, Query(max_length=128)] = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    start_time: Annotated[str | None, Query(max_length=64)] = None,
+    end_time: Annotated[str | None, Query(max_length=64)] = None,
+    cursor: Annotated[str | None, Query(max_length=256)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> CompactEventSearchResponse:
+    """Return lightweight event rows with entity previews and accurate total counts."""
+    limiter.check(request)
+    filters = _build_event_filter(
+        host=host,
+        host_contains=host_contains,
+        channel=channel,
+        channels=channels,
+        provider=provider,
+        event_id=event_id,
+        event_ids=event_ids,
+        sid=sid,
+        user=user,
+        source=source,
+        sources=sources,
+        process=process,
+        ip=ip,
+        domain=domain,
+        file_hash=file_hash,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    try:
+        events, next_cursor = store.search(filters=filters, cursor=cursor, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    total_matching = store.count(filters=filters)
+    total_stored = store.count()
+    return CompactEventSearchResponse(
+        events=[to_compact_event(ev) for ev in events],
+        next_cursor=next_cursor,
+        total_matching=total_matching,
+        total_stored=total_stored,
     )
 
 

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Stops the SOCPrimeCollector background Scheduled Task cleanly without deleting
     collected evidence, checkpoints, or operational logs.
@@ -17,10 +17,16 @@ try {
         exit 0
     }
     Stop-ScheduledTask -TaskName $script:TaskName -ErrorAction Stop
-    Start-Sleep -Seconds 2
+    $deadline = (Get-Date).AddSeconds(6)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 400
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like "*windows_collector.ps1*" -and $_.CommandLine -notlike "*-VerifyChannelsOnly*" })
+        if ($procs.Count -eq 0) { break }
+    }
     $after = Get-ScheduledTask -TaskName $script:TaskName
     Write-Host "SOC Prime Collector stopped cleanly (Task State: $($after.State))." -ForegroundColor Green
-    Write-Host "Checkpoints preserved at $($script:CheckpointFile)" -ForegroundColor Gray
+    Write-Host "Checkpoints preserved at $($script:CheckpointFile); locally stored telemetry remains intact." -ForegroundColor Gray
     exit 0
 } catch {
     $msg = $_.Exception.Message

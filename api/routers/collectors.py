@@ -23,7 +23,7 @@ from trace_soc.store.base import EventStore
 
 logger = logging.getLogger(__name__)
 
-# Push routes exposed to the authenticated VM collector listener
+# Push routes exposed to the authenticated Windows sensor listener
 collector_push_router = APIRouter(prefix="/collectors", tags=["Collectors"])
 
 # Read/monitoring routes exposed ONLY on the localhost control/UI backend

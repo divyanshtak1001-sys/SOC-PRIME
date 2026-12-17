@@ -96,7 +96,10 @@ class SqliteEventStore(EventStore):
             connect_args["check_same_thread"] = False
             connect_args["timeout"] = 30.0
 
-        self.engine = create_engine(db_url, echo=echo, connect_args=connect_args)
+        pool_options: dict[str, int] = {}
+        if self.is_sqlite and ":memory:" not in db_url:
+            pool_options = {"pool_size": 5, "max_overflow": 10, "pool_timeout": 30}
+        self.engine = create_engine(db_url, echo=echo, connect_args=connect_args, **pool_options)
 
         # Enforce WAL mode and foreign keys on SQLite connection
         if self.is_sqlite:
@@ -113,6 +116,10 @@ class SqliteEventStore(EventStore):
 
         if create_tables_if_missing:
             Base.metadata.create_all(self.engine)
+            if self.is_sqlite:
+                with self.engine.begin() as conn:
+                    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_events_provider ON events (provider)"))
+                    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_events_source ON events (source)"))
 
     def verify_wal_mode(self) -> bool:
         """Verify that SQLite is currently running in WAL journal mode."""
@@ -121,6 +128,17 @@ class SqliteEventStore(EventStore):
         with self.engine.connect() as conn:
             result = conn.execute(text("PRAGMA journal_mode;")).scalar()
             return str(result).lower() == "wal"
+
+    def get_migration_version(self) -> str | None:
+        """Return the current Alembic migration revision if alembic_version exists."""
+        try:
+            with self.engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT version_num FROM alembic_version LIMIT 1;")
+                ).scalar()
+                return str(row) if row else None
+        except Exception:
+            return None
 
     @staticmethod
     def _to_model(event: NormalizedEvent) -> EventModel:
@@ -260,6 +278,124 @@ class SqliteEventStore(EventStore):
                 return None
             return self._to_schema(model)
 
+    def get_many(self, uids: list[str]) -> list[NormalizedEvent]:
+        """Retrieve multiple stored events by event_uid in chronological order."""
+        if not uids:
+            return []
+        unique_uids = list(dict.fromkeys(uids))
+        rows: list[EventModel] = []
+        with self.session_factory() as session:
+            for offset in range(0, len(unique_uids), 500):
+                chunk = unique_uids[offset : offset + 500]
+                rows.extend(
+                    session.execute(select(EventModel).where(EventModel.event_uid.in_(chunk)))
+                    .scalars()
+                    .all()
+                )
+        events = [self._to_schema(row) for row in rows]
+        events.sort(key=lambda ev: ev.event_time_utc)
+        return events
+
+    def get_filter_facets(self, sample_limit: int = 200) -> dict[str, Any]:
+        """Return indexed distinct filter facets and recent entity suggestions."""
+        with self.session_factory() as session:
+            hosts = [
+                str(row[0])
+                for row in session.execute(
+                    select(EventModel.host, func.count(EventModel.id))
+                    .group_by(EventModel.host)
+                    .order_by(func.count(EventModel.id).desc())
+                    .limit(30)
+                ).all()
+                if row[0]
+            ]
+            channels = [
+                str(row[0])
+                for row in session.execute(
+                    select(EventModel.channel, func.count(EventModel.id))
+                    .group_by(EventModel.channel)
+                    .order_by(func.count(EventModel.id).desc())
+                    .limit(30)
+                ).all()
+                if row[0]
+            ]
+            providers = [
+                str(row[0])
+                for row in session.execute(
+                    select(EventModel.provider, func.count(EventModel.id))
+                    .where(EventModel.provider.is_not(None))
+                    .group_by(EventModel.provider)
+                    .order_by(func.count(EventModel.id).desc())
+                    .limit(30)
+                ).all()
+                if row[0]
+            ]
+            event_ids = [
+                int(row[0])
+                for row in session.execute(
+                    select(EventModel.event_id, func.count(EventModel.id))
+                    .group_by(EventModel.event_id)
+                    .order_by(func.count(EventModel.id).desc())
+                    .limit(25)
+                ).all()
+            ]
+            sources = [
+                str(row[0])
+                for row in session.execute(
+                    select(EventModel.source).distinct().limit(10)
+                ).all()
+                if row[0]
+            ]
+            recent_data_rows = session.execute(
+                select(EventModel.data, EventModel.sid)
+                .order_by(EventModel.id.desc())
+                .limit(sample_limit)
+            ).all()
+
+        users: set[str] = set()
+        processes: set[str] = set()
+        ips: set[str] = set()
+        domains: set[str] = set()
+        for raw_data, sid in recent_data_rows:
+            if sid and sid not in {"-", "S-1-5-18"}:
+                users.add(str(sid))
+            data = raw_data
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data)
+                except Exception:
+                    data = {}
+            if not isinstance(data, dict):
+                continue
+            for uk in ("target_user_name", "subject_user_name", "user", "account_name"):
+                u = data.get(uk)
+                if isinstance(u, str) and u.strip() and u.strip() not in {"-", "SYSTEM"}:
+                    users.add(u.strip())
+            for pk in ("image", "process_name", "new_process_name"):
+                p = data.get(pk)
+                if isinstance(p, str) and p.strip():
+                    processes.add(p.strip().rsplit("\\", 1)[-1])
+            for ik in ("source_ip", "destination_ip", "ip_address", "src_ip", "dest_ip"):
+                ip = data.get(ik)
+                if isinstance(ip, str) and ip.strip() and ip.strip() != "-":
+                    ips.add(ip.strip())
+            for dk in ("query_name", "query_name_full", "domain_name"):
+                dom = data.get(dk)
+                if isinstance(dom, str) and dom.strip() and dom.strip() != "-":
+                    domains.add(dom.strip())
+
+        return {
+            "hosts": hosts,
+            "channels": channels,
+            "providers": providers,
+            "event_ids": event_ids,
+            "sources": sources,
+            "users": sorted(users)[:25],
+            "processes": sorted(processes)[:25],
+            "ips": sorted(ips)[:25],
+            "domains": sorted(domains)[:25],
+        }
+
     @staticmethod
     def _escape_like(term: str) -> str:
         """Escape SQL LIKE wildcard characters to prevent wildcard injection."""
@@ -269,22 +405,69 @@ class SqliteEventStore(EventStore):
         """Apply EventFilter criteria to a SQLAlchemy query."""
         if filters.host:
             query = query.where(EventModel.host == filters.host.lower())
+        if filters.host_contains:
+            pat = f"%{self._escape_like(filters.host_contains.strip().lower())}%"
+            query = query.where(EventModel.host.ilike(pat, escape="\\"))
         if filters.channel:
             query = query.where(EventModel.channel == filters.channel)
+        if filters.channels:
+            query = query.where(EventModel.channel.in_(filters.channels))
+        if filters.provider:
+            pat = f"%{self._escape_like(filters.provider.strip())}%"
+            query = query.where(EventModel.provider.ilike(pat, escape="\\"))
         if filters.event_id is not None:
             query = query.where(EventModel.event_id == filters.event_id)
+        if filters.event_ids:
+            query = query.where(EventModel.event_id.in_(filters.event_ids))
         if filters.sid:
             query = query.where(EventModel.sid == filters.sid)
         if filters.source:
             query = query.where(EventModel.source == filters.source)
+        if filters.sources:
+            query = query.where(EventModel.source.in_(filters.sources))
         if filters.ingest_batch_id:
             query = query.where(EventModel.ingest_batch_id == filters.ingest_batch_id)
         if filters.start_time:
             query = query.where(EventModel.event_time_utc >= filters.start_time.astimezone(UTC))
         if filters.end_time:
             query = query.where(EventModel.event_time_utc <= filters.end_time.astimezone(UTC))
+        if filters.user:
+            cleaned = filters.user.strip()
+            pat = f"%{self._escape_like(cleaned)}%"
+            query = query.where(
+                or_(
+                    EventModel.sid == cleaned,
+                    EventModel.sid.ilike(pat, escape="\\"),
+                    cast(EventModel.data, String).ilike(pat, escape="\\"),
+                    EventModel.raw.ilike(pat, escape="\\"),
+                )
+            )
         if filters.process:
             pat = f"%{self._escape_like(filters.process.strip())}%"
+            query = query.where(
+                or_(
+                    cast(EventModel.data, String).ilike(pat, escape="\\"),
+                    EventModel.raw.ilike(pat, escape="\\"),
+                )
+            )
+        if filters.ip:
+            pat = f"%{self._escape_like(filters.ip.strip())}%"
+            query = query.where(
+                or_(
+                    cast(EventModel.data, String).ilike(pat, escape="\\"),
+                    EventModel.raw.ilike(pat, escape="\\"),
+                )
+            )
+        if filters.domain:
+            pat = f"%{self._escape_like(filters.domain.strip())}%"
+            query = query.where(
+                or_(
+                    cast(EventModel.data, String).ilike(pat, escape="\\"),
+                    EventModel.raw.ilike(pat, escape="\\"),
+                )
+            )
+        if filters.file_hash:
+            pat = f"%{self._escape_like(filters.file_hash.strip())}%"
             query = query.where(
                 or_(
                     cast(EventModel.data, String).ilike(pat, escape="\\"),
@@ -295,6 +478,7 @@ class SqliteEventStore(EventStore):
             pat = f"%{self._escape_like(filters.search.strip())}%"
             query = query.where(
                 or_(
+                    EventModel.event_uid.ilike(pat, escape="\\"),
                     EventModel.host.ilike(pat, escape="\\"),
                     EventModel.channel.ilike(pat, escape="\\"),
                     EventModel.provider.ilike(pat, escape="\\"),
@@ -393,6 +577,38 @@ class SqliteEventStore(EventStore):
                 last_time = last_row.event_time_utc
                 last_id = last_row.id
 
+    def iter_search(
+        self,
+        filters: EventFilter,
+        batch_size: int = 500,
+        max_events: int = 50_000,
+    ) -> Iterator[NormalizedEvent]:
+        """Stream filtered events in event-time order with a visible bounded ceiling."""
+        yielded = 0
+        last_time = filters.start_time.astimezone(UTC) if filters.start_time else datetime.min.replace(tzinfo=UTC)
+        last_id = -1
+        while yielded < max_events:
+            with self.session_factory() as session:
+                stmt = select(EventModel)
+                stmt = self._apply_filters(stmt, filters)
+                stmt = stmt.where(
+                    or_(
+                        EventModel.event_time_utc > last_time,
+                        and_(EventModel.event_time_utc == last_time, EventModel.id > last_id),
+                    )
+                )
+                rows = session.execute(
+                    stmt.order_by(EventModel.event_time_utc.asc(), EventModel.id.asc()).limit(
+                        min(batch_size, max_events - yielded)
+                    )
+                ).scalars().all()
+                if not rows:
+                    break
+                for row in rows:
+                    yield self._to_schema(row)
+                yielded += len(rows)
+                last_time, last_id = rows[-1].event_time_utc, rows[-1].id
+
     def count(self, filters: EventFilter | None = None) -> int:
         """Count total events matching the filter criteria."""
         with self.session_factory() as session:
@@ -479,19 +695,21 @@ class SqliteEventStore(EventStore):
             ).all()
             active_hosts = [EventHostCount(host=str(h), count=int(n)) for h, n in host_rows]
 
-            # Bucket event_time_utc in the last 24h by hour in Python (SQLite & Postgres portable)
-            recent_times = (
-                session.execute(
-                    select(EventModel.event_time_utc).where(EventModel.event_time_utc >= day_cutoff)
+            # Aggregate hourly volume inside SQLite instead of materializing every timestamp.
+            recent_times = session.execute(
+                select(
+                    func.strftime("%Y-%m-%dT%H:00:00", EventModel.event_time_utc),
+                    func.count(EventModel.id),
                 )
-                .scalars()
-                .all()
-            )
+                .where(EventModel.event_time_utc >= day_cutoff)
+                .group_by(func.strftime("%Y-%m-%dT%H:00:00", EventModel.event_time_utc))
+            ).all()
             bucket_counts: dict[datetime, int] = {}
-            for ts in recent_times:
-                dt_utc = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
-                hour_dt = dt_utc.replace(minute=0, second=0, microsecond=0)
-                bucket_counts[hour_dt] = bucket_counts.get(hour_dt, 0) + 1
+            for bucket, count in recent_times:
+                if not bucket:
+                    continue
+                hour_dt = datetime.fromisoformat(str(bucket)).replace(tzinfo=UTC)
+                bucket_counts[hour_dt] = int(count)
             hourly_volume = [
                 EventTimeBucket(bucket_utc=b, count=cnt) for b, cnt in sorted(bucket_counts.items())
             ]

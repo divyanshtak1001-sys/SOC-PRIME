@@ -1,0 +1,113 @@
+title: Windows Security Log Cleared
+id: socp-log-cleared
+status: stable
+level: high
+description: Detects a Windows Security or System event log clear.
+logsource:
+  product: windows
+detection:
+  selection:
+    event_id: [1102, 104]
+  condition: selection
+tags:
+  - attack.t1070.001
+---
+title: Encoded PowerShell Command
+id: socp-powershell-encoded
+status: stable
+level: high
+description: Detects encoded PowerShell command arguments or base64 decoding in script content.
+logsource:
+  product: windows
+detection:
+  selection_event:
+    event_id: [1, 4103, 4104, 4688]
+  selection_encoded:
+    data.command_line|contains: ['-enc ', '-encodedcommand ', 'frombase64string']
+  selection_encoded_script:
+    data.script_block_text|contains: ['frombase64string']
+  condition: selection_event and selection_encoded or selection_event and selection_encoded_script
+tags:
+  - attack.t1059.001
+---
+title: PowerShell Download and Execute
+id: socp-powershell-download-execute
+status: stable
+level: high
+description: Detects PowerShell download primitives combined with dynamic execution.
+logsource:
+  product: windows
+detection:
+  selection_event:
+    event_id: [1, 4103, 4104, 4688]
+  selection_download:
+    data.command_line|contains: ['downloadstring', 'invoke-webrequest', 'start-bitstransfer']
+  selection_execute:
+    data.command_line|contains: ['iex', 'invoke-expression']
+  selection_script_download:
+    data.script_block_text|contains: ['downloadstring', 'invoke-webrequest', 'start-bitstransfer']
+  selection_script_execute:
+    data.script_block_text|contains: ['iex', 'invoke-expression']
+  condition: selection_event and selection_download and selection_execute or selection_event and selection_script_download and selection_script_execute
+tags:
+  - attack.t1059.001
+  - attack.t1105
+---
+title: Scheduled Task Persistence
+id: socp-scheduled-task-created
+status: stable
+level: medium
+description: Detects scheduled task creation or update events.
+logsource:
+  product: windows
+detection:
+  selection:
+    event_id: [106, 140, 4698, 4702]
+  condition: selection
+tags:
+  - attack.t1053.005
+---
+title: New Windows Service Installed
+id: socp-service-installed
+status: stable
+level: medium
+description: Detects Windows service installation events.
+logsource:
+  product: windows
+detection:
+  selection:
+    event_id: [7045, 4697]
+  condition: selection
+tags:
+  - attack.t1543.003
+---
+title: Microsoft Defender Threat Detected
+id: socp-defender-threat-detected
+status: stable
+level: high
+description: Detects a Windows Defender malware or potentially unwanted software detection or remediation event.
+logsource:
+  product: windows
+detection:
+  selection_channel:
+    channel: Microsoft-Windows-Windows Defender/Operational
+  selection_provider:
+    provider: Microsoft-Windows-Windows Defender
+  selection_event:
+    event_id: [1116, 1117]
+  condition: selection_channel and selection_provider and selection_event
+---
+title: Windows Audit Policy Changed
+id: socp-audit-policy-changed
+status: stable
+level: medium
+description: Detects a Windows audit policy change that can reduce security event visibility.
+logsource:
+  product: windows
+detection:
+  selection:
+    channel: Security
+    event_id: 4719
+  condition: selection
+tags:
+  - attack.t1562.002

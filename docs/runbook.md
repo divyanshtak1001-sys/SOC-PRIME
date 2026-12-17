@@ -1,50 +1,41 @@
 # SOC Prime — Operational Runbook
 
-## Local Development Setup
+## Native Windows installation
 
-### 1. Prerequisites
-- Python 3.11+
-- Git
-- Virtual environment (`venv`)
+1. Extract `SOC-Prime-Windows-Install.zip` to a user-writable directory.
+2. Confirm Python 3.11+ and Node.js 20.19+ or 22.12+ are available on PATH.
+3. Double-click `RUN-SOC-PRIME.bat` and approve its one-time UAC prompt.
+4. Open `http://127.0.0.1:5173/monitoring` if the dashboard does not open automatically.
 
-### 2. Initial Setup
-```bash
-# Create virtual environment
-python3 -m venv .venv
+The launcher installs pinned Python and npm packages into the extracted project,
+creates a loopback-only backend configuration and TLS pin, runs database migrations,
+starts API/UI processes, and installs the collector scheduled task as
+`NT AUTHORITY\LOCAL SERVICE`. The UAC approval authorizes the one-time scheduled-task
+and event-log permission setup. A limited current-user logon task starts and supervises
+the local API/UI stack. It does not disable Windows security controls.
 
-# Activate virtual environment
-source .venv/bin/activate  # On Linux/macOS
-# or .venv\Scripts\activate on Windows
+## Verify genuine telemetry
 
-# Install pinned dependencies
-pip install -r requirements-dev.txt
+- Check `C:\ProgramData\SOCPrime\logs\status.json` and `collector.log`.
+- Check the collector status using `packaging\windows-sensor\MONITOR-STATUS.bat`.
+- Confirm newly generated Windows events appear on the dashboard over its live SSE stream.
+- Sysmon network events require Sysmon to be installed and configured beforehand.
+- The current build does not ingest Pktmon captures and cannot verify live packet capture.
 
-# Copy environment template
-cp .env.example .env
+Do not treat synthetic fixtures or unit-test events as evidence of live monitoring.
+
+## Stop and uninstall
+
+- Double-click `STOP-SOC-PRIME.bat` to stop the sensor task and local API/dashboard
+  processes. The install remains and can be restarted with `RUN-SOC-PRIME.bat`.
+- Double-click `UNINSTALL-SOC-PRIME.bat` to stop the stack and remove the sensor task,
+  copied collector, and protected token. Approve UAC for the uninstall. The SQLite
+  database and extracted project directory are preserved.
+
+## Development checks
+
+```powershell
+python -m pytest
+python -m ruff check .
+python -m mypy trace_soc api tests
 ```
-
-### 3. Running Quality Checks
-```bash
-# Run Ruff linting
-ruff check .
-
-# Run Ruff format check
-ruff format --check .
-
-# Run Mypy static type analysis
-mypy trace_soc api tests
-
-# Run pytest test suite with coverage
-pytest --cov=trace_soc --cov=api --cov-report=term-missing
-```
-
-### 4. Running the Backend Server
-```bash
-uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-## Lab VM Operations
-
-1. **VM Configuration:** Windows 11 isolated VM on a host-only virtual adapter.
-2. **Collector Execution:** Run the PowerShell collector script as an administrator/Event Log Reader service on the VM.
-3. **Verification:** Confirm events arrive at `http://<host-only-ip>:8000/api/v1/ingest/events` with valid bearer token.

@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import re
+import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -66,6 +69,11 @@ def test_build_windows_sensor_zip_structure_and_hashes(tmp_path: Path) -> None:
 
         example_cfg = json.loads(zf.read(f"{TOP_DIR}/config/config.example.json").decode("utf-8"))
         assert "Security" in example_cfg["channels"]
+        assert "Application" in example_cfg["channels"]
+        assert (
+            "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall"
+            in example_cfg["channels"]
+        )
         assert "Microsoft-Windows-Sysmon/Operational" in example_cfg["channels"]
 
 
@@ -81,7 +89,10 @@ def test_windows_sensor_security_invariants() -> None:
     # Service account must be LOCAL SERVICE, never registering collector tasks as SYSTEM
     assert "NT AUTHORITY\\LOCALSERVICE" in common_ps1
     assert "Register-ScheduledTask" not in legacy_install
-    assert "S-1-5-32-573" in install_ps1  # SID lookup for Event Log Readers on Win10 Home
+    assert "Add-LocalGroupMember" not in install_ps1
+    assert "S-1-5-32-573" not in install_ps1
+    assert "(A;;0x1;;;S-1-5-19)" in common_ps1
+    assert "Add-ReadOnlyLocalServiceAceToSddl" in install_ps1
 
     # Explicitly check Register-ScheduledTask calls never use SYSTEM UserId
     for ps_text in (install_ps1, validate_ps1):
@@ -92,14 +103,83 @@ def test_windows_sensor_security_invariants() -> None:
 
     # DPAPI and TLS pinning primitives present
     assert "ProtectedData" in validate_ps1
+    assert "Get-ScheduledTaskInfo" in validate_ps1
+    assert "LastTaskResult" in validate_ps1
+    assert "perm_check_bootstrap.log" in validate_ps1
+    assert 'LOCAL SERVICE:(OI)(CI)(M)' in validate_ps1
     assert "ProtectedData" in collector_ps1
     assert "ServerCertificateValidationCallback" in collector_ps1
     assert "ToXml()" in collector_ps1
-    assert "/api/v1/health" in common_ps1
+    assert "/api/v1/ready" in common_ps1
+    assert "SslStream" in common_ps1
+
+    # No HTTP downgrade fallback or trust-all in wizard/common
+    setup_ps1 = (pkg_dir / "installer" / "setup-wizard.ps1").read_text(encoding="utf-8-sig")
+    assert "Switch to plain HTTP" not in setup_ps1
+    assert "Test-ValidCollectorId" in setup_ps1
 
     # No hardcoded bearer token literals in collector or installer scripts
     for script_path in list((pkg_dir / "installer").glob("*.ps1")) + [
         REPO_ROOT / "collector" / "windows_collector.ps1"
     ]:
-        content = script_path.read_text(encoding="utf-8")
-        assert "SOC_PRIME_COLLECTOR_TOKEN=" not in content
+        content = script_path.read_text(encoding="utf-8-sig")
+        assert not re.search(
+            r"""(?mi)^\s*(?:\$env:)?SOC_PRIME_COLLECTOR_TOKEN\s*=\s*['"][^'"]+['"]""",
+            content,
+        )
+
+    # PowerShell 5.1 safety: StrictMode optional property helpers & safe native capture
+    assert "Get-SafeConfigProperty" in common_ps1
+    assert "Invoke-NativeCapture" in common_ps1
+    assert "ProcessStartInfo" in common_ps1
+    assert "& wevtutil gl" not in common_ps1
+    assert "Get-SafeConfigProperty" in install_ps1
+
+
+def test_native_windows_launcher_requests_firewall_and_application_logs() -> None:
+    """Keep the one-click native sensor configured for built-in logs and optional firewall events."""
+    launcher = (REPO_ROOT / "scripts" / "windows" / "run-soc-prime.ps1").read_text(
+        encoding="utf-8-sig"
+    )
+    assert '"Application"' in launcher
+    assert '"Microsoft-Windows-Windows Firewall With Advanced Security/Firewall"' in launcher
+
+
+def test_powershell_scripts_utf8_bom_and_syntax() -> None:
+    """All .ps1/.psm1 scripts must have UTF-8 BOM, ASCII-clean text, and pass PowerShell parser."""
+    ps_files = sorted(
+        list((REPO_ROOT / "collector").rglob("*.ps*"))
+        + list((REPO_ROOT / "lab").rglob("*.ps*"))
+        + list((REPO_ROOT / "packaging" / "windows-sensor").rglob("*.ps*"))
+        + list((REPO_ROOT / "scripts" / "windows").rglob("*.ps*"))
+    )
+    assert len(ps_files) >= 12
+
+    for path in ps_files:
+        if path.suffix.lower() not in (".ps1", ".psm1"):
+            continue
+        raw = path.read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf"), f"Missing UTF-8 BOM in {path}"
+        decoded = raw[3:].decode("utf-8")
+        non_ascii = [ch for ch in decoded if ord(ch) > 127]
+        assert not non_ascii, f"Non-ASCII characters found in {path}: {non_ascii[:5]}"
+
+    pwsh_bin = shutil.which("pwsh")
+    if pwsh_bin:
+        cmd = [
+            pwsh_bin,
+            "-NoProfile",
+            "-Command",
+            (
+                "$errsTotal = 0; "
+                "Get-ChildItem -Path 'collector','lab','packaging/windows-sensor','scripts/windows' -Include *.ps1,*.psm1 -Recurse | "
+                "ForEach-Object { "
+                "  $t=$null; $e=$null; "
+                "  $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$t, [ref]$e); "
+                '  if ($e.Count -gt 0) { Write-Error "$($_.FullName): $($e[0].Message)"; $errsTotal += $e.Count } '
+                "}; "
+                "if ($errsTotal -gt 0) { exit 1 }"
+            ),
+        ]
+        res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)  # noqa: S603
+        assert res.returncode == 0, f"PowerShell parser failed:\n{res.stderr}\n{res.stdout}"

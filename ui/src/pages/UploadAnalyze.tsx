@@ -1,18 +1,18 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
   FileSpreadsheet,
   FileJson,
   FileWarning,
   File as FileIcon,
-  Loader2,
+  Search,
   UploadCloud,
 } from 'lucide-react'
 import { PageBody, PageHeader } from '../components/PageHeader'
 import { Panel } from '../components/ui'
 import { fmtBytes } from '../lib/format'
 
-type UploadStatus = 'idle' | 'validating' | 'queued' | 'error'
+type UploadStatus = 'validating' | 'error'
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024 // matches SOC_PRIME_MAX_UPLOAD_BYTES
 const ACCEPTED_EXTENSIONS = ['.evtx', '.json', '.jsonl', '.csv'] as const
@@ -59,15 +59,23 @@ const TIMEZONES = [
   'Australia/Sydney',
 ]
 
-// Ingestion note: the backend exposes POST /api/v1/ingest/events (normalized batch, requires
-// the collector bearer token) and POST /api/v1/ingest/raw-xml (collector XML envelopes). There
-// is NO browser-facing upload/parse endpoint yet (trace_soc/ingest is a placeholder, and
-// exposing the collector token in the browser is forbidden). Uploads are therefore validated
-// client-side and queued for the future upload API — clearly communicated to the analyst.
+// The UI intentionally validates uploads locally and does not forward telemetry with the
+// collector credential. No authenticated analyst upload/parse API is currently exposed.
 export default function UploadAnalyze() {
   const [items, setItems] = useState<UploadedFile[]>([])
+  const [queueFilter, setQueueFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
   const [dragging, setDragging] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+
+  const filteredItems = useMemo(() => {
+    const q = queueFilter.trim().toLowerCase()
+    return items.filter((it) => {
+      if (statusFilter && it.status !== statusFilter) return false
+      if (q && !`${it.file.name} ${it.message ?? ''}`.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [items, queueFilter, statusFilter])
 
   function validate(file: File): UploadedFile {
     const ext = '.' + file.name.split('.').pop()?.toLowerCase()
@@ -90,29 +98,12 @@ export default function UploadAnalyze() {
     if (file.size === 0) {
       return { file, status: 'error', message: 'File is empty', progress: 0 }
     }
-    return { file, status: 'queued', progress: 0 }
+    return { file, status: 'validating', message: 'Local checks passed; file has not been uploaded or analyzed', progress: 100 }
   }
 
   function addFiles(files: FileList | null) {
     if (!files) return
-    const validated = Array.from(files).map((f) => {
-      const item = validate(f)
-      if (item.status === 'queued') {
-        item.status = 'queued'
-        // simulate local validation progress (no backend upload occurs yet)
-        let p = 0
-        const t = setInterval(() => {
-          p = Math.min(p + 12, 100)
-          setItems((prev) =>
-            prev.map((it) =>
-              it.file === f ? { ...it, progress: p, status: p >= 100 ? 'validating' : 'queued' } : it,
-            ),
-          )
-          if (p >= 100) clearInterval(t)
-        }, 90)
-      }
-      return item
-    })
+    const validated = Array.from(files).map((file) => validate(file))
     setItems((prev) => [...prev, ...validated])
   }
 
@@ -166,38 +157,63 @@ export default function UploadAnalyze() {
               </div>
 
               <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
-                <FormatCard icon={<FileIcon size={14} />} name=".evtx" desc="Windows event log — parsed server-side with python-evtx, no code execution" />
-                <FormatCard icon={<FileJson size={14} />} name=".json / .jsonl" desc="Normalized event records matching the SOC Prime event schema" />
-                <FormatCard icon={<FileSpreadsheet size={14} />} name=".csv" desc="Defined-schema CSV with explicit column mapping and timezone selection" />
+                <FormatCard icon={<FileIcon size={14} />} name=".evtx" desc="Accepted locally; backend parsing is not available from this UI" />
+                <FormatCard icon={<FileJson size={14} />} name=".json / .jsonl" desc="Accepted locally; backend parsing is not available from this UI" />
+                <FormatCard icon={<FileSpreadsheet size={14} />} name=".csv" desc="Accepted locally; mapping is a draft and not submitted" />
               </div>
 
               <p className="mt-3 rounded border border-amber-400/20 bg-amber-400/5 p-2.5 text-[11.5px] leading-relaxed text-amber-200/80">
-                <strong>Pipeline status:</strong> files are validated locally (format, size, emptiness)
-                and queued, but server-side parsing is not yet available — the upload ingestion API
-                (trace_soc/ingest) is an unimplemented phase, and the existing ingest endpoints
-                require the collector bearer token which must never be exposed to the browser. When
-                the upload endpoint ships, this queue submits directly to it.
+                <strong>Not yet analyzed:</strong> files are validated locally (format, size, emptiness)
+                and queued only in this browser session. Server-side parsing is not available from this UI;
+                no data has been uploaded, parsed, or stored. Collector credentials are never exposed to
+                the browser. Use the backend's supported authorized ingest workflow instead.
               </p>
             </Panel>
 
             {/* File queue */}
-            <Panel title={`Upload queue (${items.length})`} className="mt-3" dense>
-              {items.length === 0 ? (
+            <Panel
+              title={`Upload queue (${filteredItems.length}/${items.length})`}
+              className="mt-3"
+              dense
+              actions={
+                <div className="flex items-center gap-1.5">
+                  <div className="relative">
+                    <Search size={11} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" />
+                    <input
+                      aria-label="Filter uploaded files"
+                      value={queueFilter}
+                      onChange={(e) => setQueueFilter(e.target.value)}
+                      placeholder="Filter files or results…"
+                      className="rounded border border-[#2a3040] bg-[#0f1218] py-0.5 pl-6 pr-2 text-[11px] text-slate-200"
+                    />
+                  </div>
+                  <select
+                    aria-label="Filter upload status"
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="rounded border border-[#2a3040] bg-[#0f1218] px-1.5 py-0.5 text-[11px] text-slate-300"
+                  >
+                    <option value="">All statuses</option>
+                    <option value="validating">Valid</option>
+                    <option value="error">Errors</option>
+                  </select>
+                </div>
+              }
+            >
+              {filteredItems.length === 0 ? (
                 <div className="px-3 py-8 text-center text-[12px] text-slate-500">
-                  No files uploaded yet.
+                  {items.length === 0 ? 'No files uploaded yet.' : 'No matching files found for these filters.'}
                 </div>
               ) : (
                 <ul className="divide-y divide-[#232836]">
-                  {items.map((it, i) => (
+                  {filteredItems.map((it, i) => (
                     <li key={i} className="px-3 py-2.5">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2.5">
                           {it.status === 'error' ? (
                             <FileWarning size={15} className="text-red-400" />
-                          ) : it.status === 'validating' ? (
-                            <CheckCircle2 size={15} className="text-green-400" />
                           ) : (
-                            <Loader2 size={15} className="animate-spin text-slate-500" />
+                            <CheckCircle2 size={15} className="text-green-400" />
                           )}
                           <div>
                             <div className="text-[12.5px] font-medium text-slate-200">
@@ -246,10 +262,10 @@ export default function UploadAnalyze() {
             <Panel title="Analysis status">
               <div className="space-y-2 text-[12px] text-slate-400">
                 <Row label="Client validation" value="Implemented" ok />
-                <Row label="Server-side parse (EVTX/JSON/CSV)" value="Not implemented — backend phase pending" />
-                <Row label="Normalization & dedup" value="Implemented in backend (shared with live mode)" ok />
-                <Row label="Detection & correlation" value="Not implemented" />
-                <Row label="Results summary" value="Awaiting detection engine" />
+                <Row label="Server-side parse (EVTX/JSON/CSV)" value="Unavailable from this UI; files remain local" />
+                <Row label="Normalization & dedup" value="Implemented for authorized live collector ingest" ok />
+                <Row label="Detection & correlation" value="Not run — awaiting authorized backend upload" />
+                <Row label="Results summary" value="No analysis results" />
               </div>
             </Panel>
 
@@ -270,8 +286,7 @@ export default function UploadAnalyze() {
                 ))}
               </select>
               <p className="mt-2 text-[11px] text-slate-500">
-                Applied at ingestion time to CSV and JSON records lacking UTC offsets, mirroring the
-                backend rule that event_time_utc must be timezone-aware.
+                This is a local draft preference only; it is not currently applied to server-side parsing.
               </p>
             </Panel>
 
@@ -300,19 +315,16 @@ export default function UploadAnalyze() {
                 ))}
               </div>
               <p className="mt-2.5 text-[11px] text-slate-500">
-                Mapping is stored per-session and will be sent with the upload once the backend
-                upload API is implemented.
+                Mapping is retained on this queued item only. No upload request is sent.
               </p>
             </Panel>
           </div>
         </div>
 
-        {/* Results summary — placeholder until detection exists */}
         <Panel title="Results summary" className="mt-3" dense>
           <div className="px-3 py-8 text-center text-[12px] text-slate-500">
-            No analysis results yet. This section summarizes events ingested, normalized, flagged by
-            detection rules and correlated into threat cases — all of which require the pending
-            upload & detection backend phases. No summary numbers are simulated.
+            No server analysis results. The queue is local-only validation; backend ingest, detection and
+            correlation are available only through the authorized live collector workflow at this time.
           </div>
         </Panel>
       </PageBody>

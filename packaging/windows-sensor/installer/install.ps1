@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs, validates, and starts the SOC Prime Windows Sensor under
     least privilege (NT AUTHORITY\LOCAL SERVICE) on Windows 10/11 (PowerShell 5.1).
@@ -11,6 +11,9 @@
 
 .PARAMETER TokenPlaintextForAutomation
     Optional SecureString token (never logged).
+
+.PARAMETER TokenEnvironmentFile
+    Optional local environment file containing SOC_PRIME_COLLECTOR_TOKEN.
 #>
 
 [CmdletBinding()]
@@ -22,7 +25,10 @@ param(
     [string]$NonInteractiveConfig = "",
 
     [Parameter(Mandatory = $false)]
-    [SecureString]$TokenPlaintextForAutomation = $null
+    [SecureString]$TokenPlaintextForAutomation = $null,
+
+    [Parameter(Mandatory = $false)]
+    [string]$TokenEnvironmentFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,22 +66,48 @@ if (Test-Path $sourceModules) {
 
 Write-Host "[2/7] Running configuration wizard..." -ForegroundColor Cyan
 $wizardScript = Join-Path $PSScriptRoot "setup-wizard.ps1"
+$global:LASTEXITCODE = 0
 if (-not [string]::IsNullOrWhiteSpace($NonInteractiveConfig)) {
     & $wizardScript -OutputConfigPath $script:ConfigFile -NonInteractiveJson $NonInteractiveConfig
 } else {
     & $wizardScript -OutputConfigPath $script:ConfigFile
 }
-if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
-    throw "Configuration wizard failed."
+$wizardExit = 0
+if (Test-Path variable:global:LASTEXITCODE) {
+    $wizardExit = [int]$global:LASTEXITCODE
+}
+if ($wizardExit -ne 0) {
+    throw "Configuration wizard failed (exit code $wizardExit)."
 }
 
 $cfg = Get-Content -Path $script:ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$cfgBackendUrl = [string](Get-SafeConfigProperty -Object $cfg -Name "backend_url" -Default "")
+$cfgTlsPin = [string](Get-SafeConfigProperty -Object $cfg -Name "tls_pinned_sha256" -Default "")
+$cfgCollectorId = [string](Get-SafeConfigProperty -Object $cfg -Name "collector_id" -Default "")
+$cfgChannelsRaw = Get-SafeConfigProperty -Object $cfg -Name "channels" -Default @()
+$cfgChannels = @($cfgChannelsRaw)
 
-# Explicit channel availability verification (especially Sysmon on fresh Windows 10 Home VM)
+if ([string]::IsNullOrWhiteSpace($cfgBackendUrl) -or [string]::IsNullOrWhiteSpace($cfgCollectorId) -or $cfgChannels.Count -eq 0) {
+    throw "Configuration file '$($script:ConfigFile)' is missing required keys (backend_url, collector_id, channels)."
+}
+if (-not $cfgBackendUrl.ToLowerInvariant().StartsWith("https://")) {
+    throw "Insecure backend_url '$cfgBackendUrl'. Plain HTTP is forbidden for bearer-token telemetry."
+}
+if (-not (Test-ValidTlsPin -Pin $cfgTlsPin)) {
+    throw "Missing or invalid 64-hex tls_pinned_sha256 in '$($script:ConfigFile)'."
+}
+if (-not (Test-ValidCollectorId -CollectorId $cfgCollectorId)) {
+    throw "Invalid collector_id '$cfgCollectorId' in '$($script:ConfigFile)'."
+}
+
+# Explicit channel availability verification (handles missing optional Sysmon/Defender/TaskScheduler safely)
 $availableChannels = @()
 $unavailableChannels = @()
-foreach ($ch in $cfg.channels) {
+foreach ($ch in $cfgChannels) {
     $probe = Get-ChannelSddl -Channel $ch
+    if ($probe.AccessDenied) {
+        throw "Access denied querying event channel '$ch' as Administrator: $($probe.Error)"
+    }
     if ($probe.Exists) {
         $availableChannels += $ch
     } else {
@@ -86,10 +118,10 @@ foreach ($ch in $cfg.channels) {
 if ($unavailableChannels.Count -gt 0) {
     Write-Host ""
     foreach ($missingCh in $unavailableChannels) {
-        Write-Host "[UNAVAILABLE] Channel '$missingCh' does NOT exist on this Windows VM." -ForegroundColor Yellow
+        Write-Host "[UNAVAILABLE] Channel '$missingCh' does NOT exist on this Windows host." -ForegroundColor Yellow
     }
     if ($unavailableChannels -contains "Microsoft-Windows-Sysmon/Operational") {
-        Write-Host "NOTE: Sysmon is NOT installed yet on this Windows 10 Home VM." -ForegroundColor Yellow
+        Write-Host "NOTE: Sysmon is NOT installed on this Windows host." -ForegroundColor Yellow
         Write-Host "      SOC Prime will NEVER pretend to collect Sysmon events when the channel is absent." -ForegroundColor Yellow
     }
     if ($availableChannels.Count -eq 0) {
@@ -97,7 +129,7 @@ if ($unavailableChannels.Count -gt 0) {
         exit 1
     }
 
-    if ([string]::IsNullOrWhiteSpace($NonInteractiveConfig)) {
+    if ([string]::IsNullOrWhiteSpace($NonInteractiveConfig) -and ($unavailableChannels -contains "Microsoft-Windows-Sysmon/Operational")) {
         Write-Host ""
         Write-Host "Options:" -ForegroundColor White
         Write-Host "  [1] Continue installing now with available channels ONLY ($($availableChannels -join ', '))" -ForegroundColor Gray
@@ -109,39 +141,59 @@ if ($unavailableChannels.Count -gt 0) {
         }
     }
 
-    $cfg.channels = $availableChannels
+    $cfg | Add-Member -MemberType NoteProperty -Name "channels" -Value $availableChannels -Force
     Write-AtomicUtf8Json -Path $script:ConfigFile -Object $cfg
+} else {
+    $availableChannels = $cfgChannels
 }
 
 $publicInfo = @{
-    backend_url          = $cfg.backend_url
-    tls_pinned_sha256    = $cfg.tls_pinned_sha256
-    collector_id         = $cfg.collector_id
-    channels             = $cfg.channels
+    backend_url          = $cfgBackendUrl
+    tls_pinned_sha256    = $cfgTlsPin
+    collector_id         = $cfgCollectorId
+    channels             = $availableChannels
     unavailable_channels = $unavailableChannels
     execution_identity   = "NT AUTHORITY\LOCAL SERVICE"
     installed_at_utc     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
 }
 Write-AtomicUtf8Json -Path $script:PublicInfoFile -Object $publicInfo
 
-Write-Host "[3/7] Verifying Kali Linux SOC Prime server health ($($cfg.backend_url))..." -ForegroundColor Cyan
-$health = Test-SocPrimeHealth -BackendUrl $cfg.backend_url -PinnedSha256 $cfg.tls_pinned_sha256
-if (-not $health.Reachable) {
+Write-Host "[3/7] Verifying SOC Prime collector readiness ($cfgBackendUrl/api/v1/ready)..." -ForegroundColor Cyan
+$health = Test-SocPrimeReadiness -BackendUrl $cfgBackendUrl -PinnedSha256 $cfgTlsPin
+if (-not $health.Ready) {
     Write-Host ""
-    Write-Host "ERROR: Cannot reach SOC Prime server at $($cfg.backend_url)/api/v1/health" -ForegroundColor Red
-    Write-Host "Detail: $($health.Error)" -ForegroundColor Yellow
+    Write-Host "ERROR: Collector readiness check failed at $cfgBackendUrl/api/v1/ready" -ForegroundColor Red
+    Write-Host "Error Type : $($health.ErrorType)" -ForegroundColor Yellow
+    Write-Host "Detail     : $($health.Error)" -ForegroundColor Yellow
     Write-Host "Check:" -ForegroundColor Yellow
-    Write-Host "  1. VirtualBox Host-Only Adapter (Adapter 2 -> vboxnet0) is attached to your VM." -ForegroundColor Gray
-    Write-Host "  2. Kali listener is running: uvicorn api.collector_app:collector_app --host <hostonly_ip> --port <port>" -ForegroundColor Gray
-    Write-Host "  3. Kali firewall allows TCP <port> on vboxnet0." -ForegroundColor Gray
+    Write-Host "  1. The local collector listener is running and bound to the configured endpoint." -ForegroundColor Gray
+    Write-Host "  2. The pinned certificate SHA-256 matches the listener certificate." -ForegroundColor Gray
+    Write-Host "  3. The collector token matches the local backend configuration." -ForegroundColor Gray
     exit 1
 }
-Write-Host "  -> Server health OK (version=$($health.Data.version), wal_mode=$($health.Data.wal_mode))" -ForegroundColor Green
+Write-Host "  -> Collector ready OK (version=$($health.Data.version), wal_mode=$($health.Data.wal_mode), migration=$($health.Data.migration_version))" -ForegroundColor Green
 
 Write-Host "[4/7] Prompting for Collector Bearer Token (protected via DPAPI, never stored plaintext)..." -ForegroundColor Cyan
 $secureToken = $TokenPlaintextForAutomation
+if ($null -eq $secureToken -and -not [string]::IsNullOrWhiteSpace($TokenEnvironmentFile)) {
+    if (-not (Test-Path -LiteralPath $TokenEnvironmentFile -PathType Leaf)) {
+        throw "Local token environment file not found: $TokenEnvironmentFile"
+    }
+    $tokenLine = Get-Content -LiteralPath $TokenEnvironmentFile -Encoding ASCII |
+        Where-Object { $_ -match '^SOC_PRIME_COLLECTOR_TOKEN=' } |
+        Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($tokenLine)) {
+        throw "SOC_PRIME_COLLECTOR_TOKEN is missing from '$TokenEnvironmentFile'."
+    }
+    $tokenValue = $tokenLine.Substring($tokenLine.IndexOf("=") + 1).Trim()
+    if ($tokenValue -notmatch '^[A-Za-z0-9._=-]{32,256}$') {
+        throw "SOC_PRIME_COLLECTOR_TOKEN in '$TokenEnvironmentFile' has an invalid format."
+    }
+    $secureToken = ConvertTo-SecureString -String $tokenValue -AsPlainText -Force
+    $tokenValue = $null
+}
 if ($null -eq $secureToken) {
-    $secureToken = Read-Host -AsSecureString "Enter SOC_PRIME_COLLECTOR_TOKEN from Kali .env"
+    $secureToken = Read-Host -AsSecureString "Enter the SOC_PRIME_COLLECTOR_TOKEN configured for this backend"
 }
 $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
 $plainToken = $null
@@ -166,16 +218,6 @@ try {
 
     Write-Host "[5/7] Configuring least-privilege channel permissions (NT AUTHORITY\LOCAL SERVICE)..." -ForegroundColor Cyan
 
-    # Resolve Event Log Readers by well-known SID S-1-5-32-573 (works on Windows 10 Home & localized builds)
-    try {
-        $elrSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-573")
-        $elrName = ($elrSid.Translate([System.Security.Principal.NTAccount])).Value
-        $elrShort = $elrName.Split('\')[-1]
-        Add-LocalGroupMember -Group $elrShort -Member "NT AUTHORITY\LOCAL SERVICE" -ErrorAction SilentlyContinue
-    } catch {
-        & net localgroup "Event Log Readers" "NT AUTHORITY\LOCAL SERVICE" /add 2>&1 | Out-Null
-    }
-
     $sddlBackup = @{}
     if (Test-Path $script:SddlBackupFile) {
         try {
@@ -186,17 +228,17 @@ try {
         } catch {}
     }
 
-    foreach ($ch in $cfg.channels) {
+    foreach ($ch in $availableChannels) {
         $info = Get-ChannelSddl -Channel $ch
         if (-not $sddlBackup.ContainsKey($ch)) {
             $sddlBackup[$ch] = $info.ChannelAccess
         }
 
-        if ($ch -ne "Security" -and -not [string]::IsNullOrWhiteSpace($info.ChannelAccess) -and ($info.ChannelAccess -match 'D:')) {
+        if (-not [string]::IsNullOrWhiteSpace($info.ChannelAccess) -and ($info.ChannelAccess -match 'D:')) {
             $updated = Add-ReadOnlyLocalServiceAceToSddl -Sddl $info.ChannelAccess
             if ($updated.Modified) {
                 Write-Host "  -> Granting read-only (0x1) access on '$ch' to LOCAL SERVICE..." -ForegroundColor Gray
-                & wevtutil sl $ch "/ca:$($updated.NewSddl)" | Out-Null
+                Set-ChannelSddlSafely -Channel $ch -Sddl $updated.NewSddl
             }
         }
     }
@@ -216,14 +258,19 @@ try {
 
         if ($secBlockedOnly) {
             Write-Host ""
-            Write-Host "Security log read failed as LOCAL SERVICE (Windows often requires a reboot for Event Log Readers group membership, OR an explicit read-only SDDL ACE)." -ForegroundColor Yellow
-            $grantSecRo = Read-Host "Grant strictly READ-ONLY (0x1) access on 'Security' to NT AUTHORITY\LOCAL SERVICE (S-1-5-19) via wevtutil? [y/N]"
+            Write-Host "Security log read failed as LOCAL SERVICE. The installer will try only a scoped read-only channel ACE." -ForegroundColor Yellow
+            if (-not [string]::IsNullOrWhiteSpace($NonInteractiveConfig)) {
+                $grantSecRo = "y"
+                Write-Host "Granting the collector read-only Security channel access required by the configured sensor." -ForegroundColor Gray
+            } else {
+                $grantSecRo = Read-Host "Grant strictly READ-ONLY (0x1) access on 'Security' to NT AUTHORITY\LOCAL SERVICE (S-1-5-19) via wevtutil? [y/N]"
+            }
             if ($grantSecRo -match '^(?i)y(es)?$') {
                 $secInfo = Get-ChannelSddl -Channel "Security"
                 if ($secInfo.Exists -and -not [string]::IsNullOrWhiteSpace($secInfo.ChannelAccess)) {
                     $secUpd = Add-ReadOnlyLocalServiceAceToSddl -Sddl $secInfo.ChannelAccess
                     if ($secUpd.Modified) {
-                        & wevtutil sl "Security" "/ca:$($secUpd.NewSddl)" | Out-Null
+                        Set-ChannelSddlSafely -Channel "Security" -Sddl $secUpd.NewSddl
                     }
                     & $validateScript -ConfigPath $script:ConfigFile
                     if ($LASTEXITCODE -ne 0) {
@@ -234,7 +281,7 @@ try {
                     exit 1
                 }
             } else {
-                Write-Host "Installation halted cleanly. Reboot Windows so Event Log Readers membership applies, then re-run INSTALL-AND-START.bat." -ForegroundColor Yellow
+                Write-Host "Installation halted. No Event Log Readers membership was changed; rerun the installer and approve the scoped Security-channel read ACE if required." -ForegroundColor Yellow
                 exit 1
             }
         } else {
@@ -247,10 +294,11 @@ try {
 }
 
 Write-Host "[6/7] Initializing checkpoints & verifying authenticated heartbeat as LOCAL SERVICE..." -ForegroundColor Cyan
+$startFromTail = [bool](Get-SafeConfigProperty -Object $cfg -Name "start_from_tail" -Default $true)
 if (!(Test-Path $script:CheckpointFile)) {
     $initCp = @{}
-    foreach ($ch in $cfg.channels) {
-        if ($cfg.start_from_tail -eq $true) {
+    foreach ($ch in $availableChannels) {
+        if ($startFromTail) {
             try {
                 $latest = Get-WinEvent -LogName $ch -MaxEvents 1 -ErrorAction SilentlyContinue
                 $initCp[$ch] = if ($latest) { [int64]$latest.RecordId } else { [int64]0 }
@@ -288,7 +336,7 @@ try { Unregister-ScheduledTask -TaskName $hbProbeTask -Confirm:$false -ErrorActi
 
 if ($hbExit -eq 2) {
     Write-Host "ERROR: Collector authentication rejected (HTTP 401/403)." -ForegroundColor Red
-    Write-Host "Verify your token matches SOC_PRIME_COLLECTOR_TOKEN in Kali .env and re-run INSTALL-AND-START.bat." -ForegroundColor Yellow
+    Write-Host "Verify your token matches the backend configuration and re-run INSTALL-AND-START.bat." -ForegroundColor Yellow
     exit 1
 } elseif ($hbExit -ne 0) {
     Write-Host "ERROR: Heartbeat test failed under LOCAL SERVICE (task exit code: $hbExit)." -ForegroundColor Red
@@ -310,8 +358,9 @@ $mainSettings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Days 0) `
     -StartWhenAvailable
 
+$autoStart = [bool](Get-SafeConfigProperty -Object $cfg -Name "auto_start" -Default $true)
 $triggers = @()
-if ($cfg.auto_start -ne $false) {
+if ($autoStart) {
     $triggers += New-ScheduledTaskTrigger -AtStartup
 }
 
@@ -344,8 +393,8 @@ Write-Host "       SOC PRIME WINDOWS SENSOR INSTALLED & RUNNING                 
 Write-Host "====================================================================" -ForegroundColor Green
 Write-Host "  Execution Identity : NT AUTHORITY\LOCAL SERVICE (Least Privilege)"
 Write-Host "  Task Name          : $($script:TaskName) (State: $($runningTask.State))"
-Write-Host "  Backend Target     : $($cfg.backend_url)"
-Write-Host "  Active Channels    : $($cfg.channels -join ', ')"
+Write-Host "  Backend Target     : $cfgBackendUrl"
+Write-Host "  Active Channels    : $($availableChannels -join ', ')"
 if ($unavailableChannels.Count -gt 0) {
     Write-Host "  Unavailable        : $($unavailableChannels -join ', ') (NOT collected)" -ForegroundColor Yellow
 }

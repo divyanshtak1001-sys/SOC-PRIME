@@ -1,0 +1,18 @@
+[Unit]
+Description=SOC Prime Kali Control Plane, Scoped Collector Listener, and Live UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/bin/bash "__REPO_ROOT__/scripts/start_kali_monitor.sh"
+ExecStop=/bin/kill -TERM $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+StandardOutput=append:__REPO_ROOT__/logs/monitor.log
+StandardError=append:__REPO_ROOT__/logs/monitor.log
+
+[Install]
+WantedBy=default.target

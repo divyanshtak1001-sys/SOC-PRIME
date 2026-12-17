@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Displays live status, connection test, checkpoints, measured resource usage,
     recent operational logs, and interactive controls without requesting UAC.
@@ -12,7 +12,7 @@ param([switch]$NoMenu)
 function Show-SensorStatus {
     Clear-Host
     Write-Host "====================================================================" -ForegroundColor Cyan
-    Write-Host "               SOC PRIME WINDOWS SENSOR — STATUS                    " -ForegroundColor Cyan
+    Write-Host "               SOC PRIME WINDOWS SENSOR - STATUS                    " -ForegroundColor Cyan
     Write-Host "====================================================================" -ForegroundColor Cyan
 
     if (!(Test-Path $script:InstallRoot)) {
@@ -24,7 +24,7 @@ function Show-SensorStatus {
     $procRunning = $false
     try {
         $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like "*windows_collector.ps1*" -and $_.CommandLine -notlike "*-VerifyChannelsOnly*" })
+            Where-Object { $_.CommandLine -like "*windows_collector.ps1*" -and $_.CommandLine -notlike "*-VerifyChannelsOnly*" -and $_.CommandLine -notlike "*-TestHeartbeatOnce*" })
         if ($procs.Count -gt 0) {
             $procRunning = $true
         }
@@ -40,42 +40,53 @@ function Show-SensorStatus {
         try { $pubData = Get-Content -Path $script:PublicInfoFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
     }
 
-    $backendUrl = if ($statusData -and $statusData.backend_url) { $statusData.backend_url } elseif ($pubData) { $pubData.backend_url } else { $null }
-    $tlsPin = if ($pubData -and $pubData.tls_pinned_sha256) { $pubData.tls_pinned_sha256 } else { "" }
+    $backendUrl = [string](Get-SafeConfigProperty -Object $statusData -Name "backend_url" -Default (Get-SafeConfigProperty -Object $pubData -Name "backend_url" -Default ""))
+    $tlsPin = [string](Get-SafeConfigProperty -Object $pubData -Name "tls_pinned_sha256" -Default "")
 
     Write-Host "Process Running     : $(if ($procRunning) { 'YES (background Session 0)' } else { 'NO' })" -ForegroundColor $(if ($procRunning) { 'Green' } else { 'Yellow' })
-    if ($pubData -and $pubData.unavailable_channels -and @($pubData.unavailable_channels).Count -gt 0) {
-        Write-Host "Unavailable Channels: $($pubData.unavailable_channels -join ', ') (NOT installed/collected)" -ForegroundColor Yellow
+    $unavail = @(Get-SafeConfigProperty -Object $pubData -Name "unavailable_channels" -Default @())
+    if ($unavail.Count -gt 0) {
+        Write-Host "Unavailable Channels: $($unavail -join ', ') (NOT installed/collected)" -ForegroundColor Yellow
     }
     if ($statusData) {
-        Write-Host "Collector ID        : $($statusData.collector_id) (PID: $($statusData.pid))"
-        Write-Host "Identity            : $($statusData.identity)"
-        Write-Host "Collector State     : $($statusData.state)"
-        Write-Host "Last Heartbeat UTC  : $($statusData.last_heartbeat_utc)"
-        Write-Host "Last Event TX UTC   : $(if ($statusData.last_successful_tx_utc) { $statusData.last_successful_tx_utc } else { 'None sent yet' })"
-        Write-Host "Events Sent Session : $($statusData.events_sent_session)"
-        if ($statusData.last_error) {
-            Write-Host "Last Error          : $($statusData.last_error)" -ForegroundColor Red
+        $colId = Get-SafeConfigProperty -Object $statusData -Name "collector_id" -Default "unknown"
+        $colPid = Get-SafeConfigProperty -Object $statusData -Name "pid" -Default "-"
+        $ident = Get-SafeConfigProperty -Object $statusData -Name "identity" -Default "unknown"
+        $st = Get-SafeConfigProperty -Object $statusData -Name "state" -Default "unknown"
+        $hbUtc = Get-SafeConfigProperty -Object $statusData -Name "last_heartbeat_utc" -Default "None yet"
+        $txUtc = Get-SafeConfigProperty -Object $statusData -Name "last_successful_tx_utc" -Default $null
+        $sentCnt = Get-SafeConfigProperty -Object $statusData -Name "events_sent_session" -Default 0
+        $lastErr = Get-SafeConfigProperty -Object $statusData -Name "last_error" -Default $null
+        $resUsage = Get-SafeConfigProperty -Object $statusData -Name "resource_usage" -Default $null
+
+        Write-Host "Collector ID        : $colId (PID: $colPid)"
+        Write-Host "Identity            : $ident"
+        Write-Host "Collector State     : $st"
+        Write-Host "Last Heartbeat UTC  : $hbUtc"
+        Write-Host "Last Event TX UTC   : $(if ($txUtc) { $txUtc } else { 'None sent yet' })"
+        Write-Host "Events Sent Session : $sentCnt"
+        if ($lastErr) {
+            Write-Host "Last Error          : $lastErr" -ForegroundColor Red
         }
-        if ($statusData.resource_usage) {
+        if ($resUsage) {
             Write-Host ""
             Write-Host "Measured Resource Usage:" -ForegroundColor Cyan
-            Write-Host ("  CPU Time          : {0} s  | Priority: {1}" -f $statusData.resource_usage.cpu_time_seconds, $statusData.resource_usage.process_priority)
-            Write-Host ("  Memory (WS/Priv)  : {0} MB / {1} MB" -f $statusData.resource_usage.working_set_mb, $statusData.resource_usage.private_memory_mb)
-            Write-Host ("  Uptime            : {0} s" -f $statusData.resource_usage.uptime_seconds)
+            Write-Host ("  CPU Time          : {0} s  | Priority: {1}" -f $resUsage.cpu_time_seconds, $resUsage.process_priority)
+            Write-Host ("  Memory (WS/Priv)  : {0} MB / {1} MB" -f $resUsage.working_set_mb, $resUsage.private_memory_mb)
+            Write-Host ("  Uptime            : {0} s" -f $resUsage.uptime_seconds)
         }
     } else {
         Write-Host "Status Snapshot     : Pending initial cycle ($($script:StatusFile))" -ForegroundColor Yellow
     }
 
-    # Live Health Check to Kali Linux server
+    # Live readiness check to the configured loopback or trusted collector listener.
     if ($backendUrl) {
-        $health = Test-SocPrimeHealth -BackendUrl $backendUrl -PinnedSha256 $tlsPin
+        $health = Test-SocPrimeReadiness -BackendUrl $backendUrl -PinnedSha256 $tlsPin
         Write-Host ""
-        if ($health.Reachable) {
-            Write-Host "Linux Server Health : CONNECTED ($backendUrl -> version $($health.Data.version))" -ForegroundColor Green
+        if ($health.Ready) {
+            Write-Host "SOC Prime Collector Ready: CONNECTED ($backendUrl/api/v1/ready -> version $($health.Data.version), migration $($health.Data.migration_version))" -ForegroundColor Green
         } else {
-            Write-Host "Linux Server Health : UNREACHABLE ($backendUrl -> $($health.Error))" -ForegroundColor Red
+            Write-Host "SOC Prime Collector Ready: UNREACHABLE ($backendUrl -> $($health.ErrorType): $($health.Error))" -ForegroundColor Red
         }
     }
 
@@ -85,10 +96,11 @@ function Show-SensorStatus {
         Write-Host "Per-Channel Checkpoints (EventRecordID):" -ForegroundColor Cyan
         try {
             $cps = Get-Content -Path $script:CheckpointFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $lagMetrics = Get-SafeConfigProperty -Object $statusData -Name "lag_metrics" -Default $null
             foreach ($prop in $cps.PSObject.Properties) {
                 $lagText = ""
-                if ($statusData -and $statusData.lag_metrics -and $statusData.lag_metrics.PSObject.Properties[$prop.Name]) {
-                    $lagText = " (lag: $($statusData.lag_metrics.($prop.Name)))"
+                if ($lagMetrics -and $lagMetrics.PSObject.Properties[$prop.Name]) {
+                    $lagText = " (lag: $($lagMetrics.($prop.Name)))"
                 }
                 Write-Host ("  - {0,-42} RecordID = {1}{2}" -f $prop.Name, $prop.Value, $lagText) -ForegroundColor Gray
             }

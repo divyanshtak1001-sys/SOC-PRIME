@@ -5,8 +5,10 @@
   --color-soc-panel: #12151c;
   --color-soc-panel2: #171b24;
   --color-soc-border: #232836;
+  --color-soc-border-strong: #30364a;
   --color-soc-accent: #7c6cf6;
   --color-soc-accent2: #4f7cf7;
+  --color-soc-focus: #a99cff;
   --color-soc-text: #d7dce6;
   --color-soc-muted: #8a93a6;
   --color-soc-crit: #ef4444;
@@ -16,8 +18,39 @@
   --color-soc-ok: #22c55e;
 }
 
+:root {
+  color-scheme: dark;
+  --soc-panel-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+  --soc-assistant-max-height: min(560px, calc(100dvh - 6rem - env(safe-area-inset-top, 0px) - max(0px, env(safe-area-inset-bottom, 0px) - 1rem)));
+}
+
+.soc-assistant-panel {
+  width: min(420px, calc(100vw - 2rem));
+  max-height: var(--soc-assistant-max-height);
+  min-height: min(260px, var(--soc-assistant-max-height));
+}
+
+@media (max-width: 1440px) {
+  .soc-assistant-panel {
+    width: min(360px, calc(100vw - 2rem));
+  }
+}
+
+@media (max-height: 800px) {
+  :root {
+    --soc-assistant-max-height: min(380px, calc(100dvh - 6rem - env(safe-area-inset-top, 0px) - max(0px, env(safe-area-inset-bottom, 0px) - 1rem)));
+  }
+}
+
+@media (max-height: 640px) {
+  :root {
+    --soc-assistant-max-height: min(240px, calc(100dvh - 6rem - env(safe-area-inset-top, 0px) - max(0px, env(safe-area-inset-bottom, 0px) - 1rem)));
+  }
+}
+
 html, body, #root {
   height: 100%;
+  min-height: 100%;
 }
 
 body {
@@ -25,6 +58,30 @@ body {
   color: var(--color-soc-text);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 13px;
+  line-height: 1.45;
+  text-rendering: optimizeLegibility;
+}
+
+#root { min-width: 0; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--color-soc-focus); outline-offset: 2px; }
+::selection { color: #fff; background: #51469a; }
+table { border-collapse: collapse; }
+thead { background: #151923; color: #929bad; }
+th { font-size: 10px; font-weight: 600; letter-spacing: .055em; text-transform: uppercase; }
+th, td { border-bottom: 1px solid #232836; }
+tbody tr { transition: background-color 120ms ease; }
+tbody tr:hover { background: rgb(255 255 255 / 2.5%); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
 }
 
 ::-webkit-scrollbar { width: 9px; height: 9px; }

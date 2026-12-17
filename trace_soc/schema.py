@@ -188,15 +188,59 @@ class EventFilter(BaseModel):
     """Filters for querying events in EventStore."""
 
     host: str | None = None
+    host_contains: str | None = None
     channel: str | None = None
+    channels: list[str] | None = None
+    provider: str | None = None
     event_id: int | None = None
+    event_ids: list[int] | None = None
     sid: str | None = None
+    user: str | None = None
     source: str | None = None
+    sources: list[str] | None = None
     process: str | None = None
+    ip: str | None = None
+    domain: str | None = None
+    file_hash: str | None = None
     search: str | None = None
     start_time: datetime | None = None
     end_time: datetime | None = None
     ingest_batch_id: str | None = None
+
+
+class CompactEvent(BaseModel):
+    """Lightweight event projection for collapsed event stream rows (raw XML omitted)."""
+
+    event_uid: str
+    event_time_utc: datetime
+    ingested_at_utc: datetime
+    source: Literal["collector", "upload", "wazuh"]
+    host: str
+    channel: str
+    provider: str | None = None
+    event_id: int
+    record_id: int
+    sid: str | None = None
+    logon_type: int | None = None
+    truncated: bool = False
+    ingest_batch_id: str | None = None
+    short_description: str
+    user: str | None = None
+    process: str | None = None
+    parent_process: str | None = None
+    network_summary: str | None = None
+    domain: str | None = None
+    file_hash: str | None = None
+    data_preview: dict[str, Any] = Field(default_factory=dict)
+
+
+class CompactEventSearchResponse(BaseModel):
+    """Paginated lightweight event query response returned by GET /api/v1/events/compact."""
+
+    events: list[CompactEvent]
+    next_cursor: str | None = None
+    total_matching: int = Field(ge=0)
+    total_stored: int = Field(ge=0)
 
 
 class EventSearchResponse(BaseModel):

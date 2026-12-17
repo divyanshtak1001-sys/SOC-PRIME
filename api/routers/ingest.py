@@ -10,7 +10,7 @@ import hashlib
 import logging
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 
 from api.config import Settings, get_settings
 from api.dependencies import (
@@ -19,6 +19,7 @@ from api.dependencies import (
     get_ingest_rate_limiter,
     verify_collector_token,
 )
+from api.routers.security_ops import process_ingested_events
 from trace_soc.normalize import NormalizationError, normalize_evtx_xml
 from trace_soc.schema import (
     BatchIngestRequest,
@@ -45,6 +46,7 @@ router = APIRouter(prefix="/ingest", tags=["Ingest"])
 )
 async def ingest_events(
     request: Request,
+    background_tasks: BackgroundTasks,
     batch: BatchIngestRequest,
     _token: Annotated[str, Depends(verify_collector_token)],
     store: Annotated[EventStore, Depends(get_event_store)],
@@ -105,6 +107,8 @@ async def ingest_events(
         duplicates,
         batch_status,
     )
+    if accepted:
+        background_tasks.add_task(process_ingested_events, store)
 
     return BatchIngestResponse(
         batch_id=batch.batch_id,
@@ -128,10 +132,11 @@ def _quarantine_uid(collector_id: str, channel: str, record_id: int, raw_sha256:
     "/raw-xml",
     response_model=RawXmlBatchResponse,
     status_code=status.HTTP_200_OK,
-    summary="Ingest raw Windows Event XML envelopes from the VM collector",
+    summary="Ingest raw Windows Event XML envelopes from the Windows sensor",
 )
 async def ingest_raw_xml(
     request: Request,
+    background_tasks: BackgroundTasks,
     batch: RawXmlBatchRequest,
     _token: Annotated[str, Depends(verify_collector_token)],
     store: Annotated[EventStore, Depends(get_event_store)],
@@ -271,6 +276,8 @@ async def ingest_raw_xml(
         quarantined_count,
         batch_status,
     )
+    if accepted_uids:
+        background_tasks.add_task(process_ingested_events, store)
 
     return RawXmlBatchResponse(
         batch_id=batch.batch_id,

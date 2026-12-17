@@ -31,10 +31,27 @@ if [[ "${COLLECTOR_HOST}" == "0.0.0.0" || "${COLLECTOR_HOST}" == "::" || "${CONT
 fi
 
 if ! ip -brief addr | grep -q "${COLLECTOR_HOST}"; then
-    echo "WARNING: IP ${COLLECTOR_HOST} was not found on any active Kali network interface!" >&2
-    echo "         Verify VirtualBox host-only adapter 'vboxnet0' is active before Windows connects." >&2
+    if command -v VBoxManage >/dev/null 2>&1; then
+        echo "Host-only IP ${COLLECTOR_HOST} not active; configuring vboxnet0..."
+        VBoxManage hostonlyif ipconfig vboxnet0 --ip "${COLLECTOR_HOST}" --netmask 255.255.255.0 >/dev/null 2>&1 || true
+    fi
 fi
 
+if ! ip -brief addr | grep -q "${COLLECTOR_HOST}"; then
+    echo "ERROR: IP ${COLLECTOR_HOST} was not found on any active Kali network interface!" >&2
+    echo "       Verify VirtualBox host-only adapter 'vboxnet0' is active before starting." >&2
+    exit 1
+fi
+
+# Prevent duplicate listeners if services are already running
+for check_port in "${CONTROL_PORT}" "${COLLECTOR_PORT}" "5173"; do
+    if ss -lnt 2>/dev/null | grep -qE ":${check_port}\b"; then
+        echo "ERROR: Port ${check_port} is already in use. Stop existing SOC Prime services first." >&2
+        exit 1
+    fi
+done
+
+mkdir -p "${ROOT_DIR}/logs"
 source "${ROOT_DIR}/.venv/bin/activate"
 
 echo "[1/4] Applying SQLite WAL database migrations..."

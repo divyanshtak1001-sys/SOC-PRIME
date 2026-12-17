@@ -1,331 +1,267 @@
-import { useMemo, useState } from 'react'
-import { BellRing, ChevronLeft, ChevronRight, Pin, PinOff, Search } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { BellRing, RefreshCw } from 'lucide-react'
 import { PageBody, PageHeader } from '../components/PageHeader'
-import { EmptyState, Panel } from '../components/ui'
-import { Drawer } from './LiveMonitoring'
-import { fmtTimeShort, SEVERITY_COLORS } from '../lib/format'
-import { SeverityBadge, StatusBadge } from '../components/ui'
-
-// ALERT ENGINE STATUS: the deterministic detection engine (trace_soc/detect) and the alert
-// store are planned phases that do not exist in the backend yet. There is no alerts endpoint.
-// This page therefore implements the complete alert-table UX against an empty local store:
-// filters, sorting, pinning, pagination and the detail drawer all work, and the table shows
-// a real empty state until the alert API exists. No fabricated alerts are ever rendered.
-
-interface AlertRow {
-  alert_id: string
-  rule: string
-  account: string
-  host: string
-  event_time_utc: string
-  severity: 'critical' | 'high' | 'medium' | 'low' | 'info'
-  confidence: number // 0..1
-  status: 'new' | 'acknowledged' | 'resolved' | 'escalated'
-  priority: number
-  evidence_event_uids: string[]
-}
-
-type SortKey = 'event_time_utc' | 'severity' | 'confidence' | 'priority' | 'alert_id'
-type SortDir = 'asc' | 'desc'
-const EMPTY_SORT: { key: SortKey; dir: SortDir } = { key: 'event_time_utc', dir: 'desc' }
-
-const PAGE_SIZE = 15
+import { SmartFilterBar, type SmartFilterValues } from '../components/SmartFilterBar'
+import { EmptyState, ErrorState, LoadingState, Panel, SeverityBadge, StatusBadge } from '../components/ui'
+import { api } from '../lib/api'
+import { useApi } from '../lib/hooks'
+import type { AlertItem } from '../lib/types'
+import { fmtTimeShort } from '../lib/format'
 
 export default function Alerts() {
-  const [alerts, setAlerts] = useState<AlertRow[]>([]) // real alerts come from the alert API when it ships
-  const [pinned, setPinned] = useState<Set<string>>(new Set())
-  const [search, setSearch] = useState('')
-  const [severity, setSeverity] = useState('')
-  const [status, setStatus] = useState('')
-  const [from, setFrom] = useState('')
-  const [to, setTo] = useState('')
-  const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>(EMPTY_SORT)
-  const [page, setPage] = useState(1)
-  const [selected, setSelected] = useState<AlertRow | null>(null)
+  const [smartFilters, setSmartFilters] = useState<SmartFilterValues>({
+    rawQuery: '',
+    windowMinutes: 1440,
+  })
+  const [verdictFilter, setVerdictFilter] = useState('')
 
-  const filtered = useMemo(() => {
-    let rows = alerts
-    if (search) {
-      const q = search.toLowerCase()
-      rows = rows.filter(
-        (a) =>
-          a.alert_id.toLowerCase().includes(q) ||
-          a.rule.toLowerCase().includes(q) ||
-          a.account.toLowerCase().includes(q) ||
-          a.host.toLowerCase().includes(q),
-      )
+  const windowMinutes = smartFilters.windowMinutes ?? 1440
+  const searchTerm =
+    smartFilters.search ||
+    smartFilters.alert_uid ||
+    smartFilters.user ||
+    smartFilters.process ||
+    smartFilters.ip ||
+    ''
+
+  const alerts = useApi(
+    () =>
+      api.alerts(windowMinutes, {
+        severities: smartFilters.severities?.join(','),
+        statuses: smartFilters.statuses?.join(','),
+        host: smartFilters.host || smartFilters.host_contains,
+        rule_id: smartFilters.rule_id,
+        case_id: smartFilters.case_id,
+        verdict: verdictFilter || undefined,
+        mitre: smartFilters.mitre,
+        start_time: smartFilters.start_time,
+        end_time: smartFilters.end_time,
+        search: searchTerm || undefined,
+      }),
+    [
+      windowMinutes,
+      smartFilters.severities?.join(','),
+      smartFilters.statuses?.join(','),
+      smartFilters.host,
+      smartFilters.host_contains,
+      smartFilters.rule_id,
+      smartFilters.case_id,
+      verdictFilter,
+      smartFilters.mitre,
+      smartFilters.start_time,
+      smartFilters.end_time,
+      searchTerm,
+    ],
+    15000,
+  )
+
+  const rows = alerts.data ?? []
+
+  useEffect(() => {
+    const stream = new EventSource(api.streamUrl())
+    stream.addEventListener('event', () => void alerts.refresh(true))
+    return () => stream.close()
+  }, [alerts.refresh])
+
+  async function update(alert: AlertItem, next: AlertItem['status']) {
+    try {
+      await api.setAlertStatus(alert.alert_uid, next)
+      await alerts.refresh(true)
+    } catch {
+      await alerts.refresh(true)
     }
-    if (severity) rows = rows.filter((a) => a.severity === severity)
-    if (status) rows = rows.filter((a) => a.status === status)
-    if (from) rows = rows.filter((a) => a.event_time_utc >= from)
-    if (to) rows = rows.filter((a) => a.event_time_utc <= to)
-    // pinned first
-    rows = [...rows].sort((a, b) => {
-      const pa = pinned.has(a.alert_id) ? 0 : 1
-      const pb = pinned.has(b.alert_id) ? 0 : 1
-      if (pa !== pb) return pa - pb
-      const av: string | number = a[sort.key]
-      const bv: string | number = b[sort.key]
-      const cmp =
-        typeof av === 'number' && typeof bv === 'number'
-          ? av - bv
-          : String(av).localeCompare(String(bv))
-      return (sort.dir as SortDir) === 'asc' ? cmp : -cmp
-    })
-    return rows
-  }, [alerts, search, severity, status, from, to, sort, pinned])
-
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
-  const pageRows = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
-
-  function toggleSort(key: SortKey) {
-    setSort((s) => (s.key === key ? { key, dir: (s.dir as SortDir) === 'asc' ? 'desc' : 'asc' } : { key, dir: 'desc' }))
-    setPage(1)
   }
 
-  function togglePin(id: string) {
-    setPinned((p) => {
-      const n = new Set(p)
-      if (n.has(id)) n.delete(id)
-      else n.add(id)
-      return n
-    })
+  async function setVerdict(alert: AlertItem, verdict: AlertItem['verdict']) {
+    try {
+      await api.setAlertFeedback(alert.alert_uid, verdict)
+      await alerts.refresh(true)
+    } catch {
+      await alerts.refresh(true)
+    }
   }
 
-  function setStatusOn(id: string, st: AlertRow['status']) {
-    setAlerts((rows) => rows.map((a) => (a.alert_id === id ? { ...a, status: st } : a)))
-  }
-
-  const th = (label: string, key?: SortKey, extra = '') => (
-    <th
-      className={`px-3 py-2 text-[10.5px] font-medium uppercase tracking-wider text-slate-500 ${key ? 'cursor-pointer select-none hover:text-slate-300' : ''} ${extra}`}
-      onClick={key ? () => toggleSort(key) : undefined}
-    >
-      {label}
-      {key && sort.key === key && (sort.dir === 'asc' ? ' ▲' : ' ▼')}
-    </th>
+  const hasFilters = Boolean(
+    smartFilters.rawQuery ||
+      smartFilters.severities?.length ||
+      smartFilters.statuses?.length ||
+      smartFilters.host ||
+      smartFilters.case_id ||
+      verdictFilter,
   )
 
   return (
     <>
       <PageHeader
         title="Alerts"
-        subtitle="Detection alerts generated by deterministic rules"
+        subtitle="Persistent alert lifecycle from qualifying deterministic findings"
         actions={
-          <div className="flex items-center gap-2">
-            <div className="relative">
-              <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-600" />
-              <input
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value)
-                  setPage(1)
-                }}
-                placeholder="Search alert, rule, account, host…"
-                className="w-64 rounded border border-[#2a3040] bg-[#0f1218] py-1.5 pl-7 pr-2 text-[12px] text-slate-200 placeholder:text-slate-600 focus:border-[#7c6cf6]/60 focus:outline-none"
-              />
-            </div>
-            <select
-              value={severity}
-              onChange={(e) => {
-                setSeverity(e.target.value)
-                setPage(1)
-              }}
-              className="rounded border border-[#2a3040] bg-[#0f1218] px-2 py-1.5 text-[12px] text-slate-300 focus:outline-none"
-            >
-              <option value="">Any severity</option>
-              {['critical', 'high', 'medium', 'low', 'info'].map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-            <select
-              value={status}
-              onChange={(e) => {
-                setStatus(e.target.value)
-                setPage(1)
-              }}
-              className="rounded border border-[#2a3040] bg-[#0f1218] px-2 py-1.5 text-[12px] text-slate-300 focus:outline-none"
-            >
-              <option value="">Any status</option>
-              {['new', 'acknowledged', 'resolved', 'escalated'].map((s) => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-            <input
-              type="datetime-local"
-              value={from}
-              onChange={(e) => setFrom(e.target.value)}
-              className="rounded border border-[#2a3040] bg-[#0f1218] px-2 py-1.5 text-[12px] text-slate-300 focus:outline-none"
-            />
-            <input
-              type="datetime-local"
-              value={to}
-              onChange={(e) => setTo(e.target.value)}
-              className="rounded border border-[#2a3040] bg-[#0f1218] px-2 py-1.5 text-[12px] text-slate-300 focus:outline-none"
-            />
-          </div>
+          <button
+            onClick={() => void alerts.refresh()}
+            aria-label="Refresh alerts"
+            className="rounded border border-[#2a3040] p-1.5 text-slate-400 hover:text-white"
+          >
+            <RefreshCw size={13} />
+          </button>
         }
       />
       <PageBody>
-        <Panel dense>
-          {alerts.length === 0 ? (
+        <Panel title={`Security alerts · ${rows.length}`} dense>
+          <SmartFilterBar
+            module="alerts"
+            placeholder='Filter alerts (e.g. "Show today’s critical alerts", status:new, case-..., host:win11)…'
+            values={smartFilters}
+            onChange={setSmartFilters}
+            onClearAll={() => {
+              setSmartFilters({ rawQuery: '', windowMinutes: 1440 })
+              setVerdictFilter('')
+            }}
+            severityOptions={[
+              { value: 'critical', label: 'Critical' },
+              { value: 'high', label: 'High' },
+              { value: 'medium', label: 'Medium' },
+              { value: 'low', label: 'Low' },
+              { value: 'informational', label: 'Informational' },
+            ]}
+            statusOptions={[
+              { value: 'new', label: 'New' },
+              { value: 'acknowledged', label: 'Acknowledged' },
+              { value: 'investigating', label: 'Investigating' },
+              { value: 'escalated', label: 'Escalated' },
+              { value: 'resolved', label: 'Resolved' },
+            ]}
+            extraControls={
+              <select
+                aria-label="Analyst verdict filter"
+                value={verdictFilter}
+                onChange={(e) => setVerdictFilter(e.target.value)}
+                className="rounded border border-[#2a3040] bg-[#0f1218] px-2 py-1 text-[11px] text-slate-300"
+              >
+                <option value="">Any verdict</option>
+                <option value="unreviewed">Unreviewed</option>
+                <option value="true_positive">Confirmed (True Positive)</option>
+                <option value="false_positive">False Positive</option>
+              </select>
+            }
+          />
+
+          {alerts.loading && !alerts.data ? (
+            <LoadingState label="Loading persisted alerts…" />
+          ) : alerts.error ? (
+            <ErrorState error={alerts.error} onRetry={() => void alerts.refresh()} />
+          ) : rows.length === 0 ? (
             <EmptyState
-              title="No alerts — detection engine not yet running"
-              message="Alerts are produced by the deterministic detection engine over stored, normalized events (trace_soc/detect is a planned phase) and no alert query API exists in the backend. The full alert workflow on this page — search, time/severity/status filters, pinning, sorting, pagination and the evidence drawer — is implemented and will populate exclusively from real engine output. No alerts are simulated."
+              title={hasFilters ? 'No matching alerts found for these filters.' : 'No qualifying alerts'}
+              message={
+                hasFilters
+                  ? 'Clear or adjust your filters to inspect other persisted alerts.'
+                  : 'No deterministic rule or correlation produced an alert in this window. Ordinary Windows events are not promoted to alerts.'
+              }
               icon={<BellRing size={28} />}
             />
           ) : (
-            <>
-              <table className="w-full text-left text-[12px]">
-                <thead>
-                  <tr className="border-b border-[#232836]">
-                    <th className="w-8 px-2 py-2"></th>
-                    {th('Alert ID', 'alert_id')}
-                    {th('Detection rule')}
-                    {th('Account')}
-                    {th('Host')}
-                    {th('Event time', 'event_time_utc')}
-                    {th('Severity', 'severity')}
-                    {th('Confidence', 'confidence')}
-                    {th('Status')}
-                    {th('Priority', 'priority')}
-                    {th('Actions', undefined, 'text-right')}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1c212c]">
-                  {pageRows.map((a) => (
-                    <tr
-                      key={a.alert_id}
-                      className="cursor-pointer hover:bg-[#161a22]"
-                      onClick={() => setSelected(a)}
-                    >
-                      <td className="px-2 py-2">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            togglePin(a.alert_id)
-                          }}
-                          className={pinned.has(a.alert_id) ? 'text-[#9d8ffb]' : 'text-slate-600 hover:text-slate-300'}
-                        >
-                          {pinned.has(a.alert_id) ? <Pin size={12} /> : <PinOff size={12} />}
-                        </button>
-                      </td>
-                      <td className="tabular px-3 py-2 font-mono text-[11px] text-slate-400">{a.alert_id}</td>
-                      <td className="px-3 py-2 text-slate-200">{a.rule}</td>
-                      <td className="px-3 py-2 text-slate-300">{a.account}</td>
-                      <td className="px-3 py-2 text-slate-300">{a.host}</td>
-                      <td className="tabular px-3 py-2 text-slate-400">{fmtTimeShort(a.event_time_utc)}</td>
-                      <td className="px-3 py-2"><SeverityBadge severity={a.severity} /></td>
-                      <td className="tabular px-3 py-2 text-slate-300">{(a.confidence * 100).toFixed(0)}%</td>
-                      <td className="px-3 py-2"><StatusBadge status={a.status} /></td>
-                      <td className="tabular px-3 py-2 text-slate-300">P{a.priority}</td>
-                      <td className="px-3 py-2 text-right">
-                        <AlertActions alert={a} onSetStatus={setStatusOn} stop />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <div className="flex items-center justify-between border-t border-[#232836] px-3 py-2 text-[11.5px] text-slate-500">
-                <span>
-                  {filtered.length} alert{filtered.length === 1 ? '' : 's'} ·{' '}
-                  {pinned.size} pinned
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    disabled={page <= 1}
-                    onClick={() => setPage((p) => p - 1)}
-                    className="rounded border border-[#2a3040] px-1.5 py-0.5 disabled:opacity-30"
-                  >
-                    <ChevronLeft size={12} />
-                  </button>
-                  <span>
-                    page {page} / {totalPages}
-                  </span>
-                  <button
-                    disabled={page >= totalPages}
-                    onClick={() => setPage((p) => p + 1)}
-                    className="rounded border border-[#2a3040] px-1.5 py-0.5 disabled:opacity-30"
-                  >
-                    <ChevronRight size={12} />
-                  </button>
-                </div>
-              </div>
-            </>
+            <div className="divide-y divide-[#1c212c]">
+              {rows.map((alert) => (
+                <article key={alert.alert_uid} className="space-y-2 px-3 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-200">{alert.title}</div>
+                      <code className="text-[10px] text-slate-600">{alert.alert_uid}</code>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <SeverityBadge severity={alert.severity} />
+                      <StatusBadge status={alert.status} />
+                    </div>
+                  </div>
+                  <p className="text-[12px] text-slate-400">{alert.description}</p>
+                  <div className="flex flex-wrap gap-3 text-[10.5px] text-slate-500">
+                    <span>{alert.rule_id}</span>
+                    <span>{alert.host}</span>
+                    <span>
+                      {fmtTimeShort(alert.first_seen_utc)} – {fmtTimeShort(alert.last_seen_utc)}
+                    </span>
+                    <span>{Math.round(alert.confidence * 100)}% confidence</span>
+                    {alert.correlation && <span>Correlated</span>}
+                    <Link to={`/findings#${encodeURIComponent(alert.alert_uid)}`} className="text-[#aaa0fb] hover:underline">
+                      View Finding →
+                    </Link>
+                  </div>
+                  <details className="text-[11px] text-slate-400">
+                    <summary className="cursor-pointer">Evidence ({alert.event_uids.length})</summary>
+                    <ul className="mt-1 space-y-1 pl-4">
+                      {alert.event_uids.map((uid) => (
+                        <li key={uid}>
+                          <Link
+                            className="font-mono text-[#aaa0fb] hover:underline"
+                            to={`/investigation?event_uid=${encodeURIComponent(uid)}`}
+                          >
+                            {uid}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="mr-1 text-slate-500">
+                      Analyst verdict: {alert.verdict.replaceAll('_', ' ')}
+                    </span>
+                    {(['true_positive', 'false_positive', 'unreviewed'] as const).map((verdict) => (
+                      <button
+                        key={verdict}
+                        disabled={alert.verdict === verdict}
+                        onClick={() => void setVerdict(alert, verdict)}
+                        className="rounded border border-[#30364a] px-2 py-1 text-slate-400 hover:border-[#7769d6] hover:text-slate-200 disabled:opacity-40"
+                      >
+                        {verdict === 'true_positive'
+                          ? 'Confirm'
+                          : verdict === 'false_positive'
+                            ? 'False positive'
+                            : 'Clear verdict'}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(alert.status === 'new'
+                      ? [
+                          ['acknowledged', 'Acknowledge'],
+                          ['investigating', 'Investigate'],
+                          ['escalated', 'Escalate'],
+                        ]
+                      : alert.status === 'resolved'
+                        ? [['new', 'Reopen']]
+                        : [
+                            ['resolved', 'Resolve'],
+                            ['new', 'Reopen'],
+                          ]
+                    ).map(([next, label]) => (
+                      <button
+                        key={next}
+                        onClick={() => void update(alert, next as AlertItem['status'])}
+                        className="rounded border border-[#30364a] px-2 py-1 text-[10px] text-slate-400 hover:border-[#7769d6] hover:text-slate-200"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <details className="text-[10px] text-slate-600">
+                    <summary className="cursor-pointer">
+                      Status and verdict history ({alert.history.length})
+                    </summary>
+                    <ul className="mt-1 pl-4">
+                      {alert.history.map((entry, index) => (
+                        <li key={`${entry.at_utc}-${index}`}>
+                          {entry.at_utc} · {entry.actor} · {entry.status ?? entry.verdict}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                </article>
+              ))}
+            </div>
           )}
         </Panel>
       </PageBody>
-
-      {selected && (
-        <Drawer title={`Alert ${selected.alert_id}`} onClose={() => setSelected(null)}>
-          <div className="space-y-1 text-[12px]">
-            <DetailRow k="Detection rule" v={selected.rule} />
-            <DetailRow k="Account" v={selected.account} />
-            <DetailRow k="Host" v={selected.host} />
-            <DetailRow k="Event time (UTC)" v={fmtTimeShort(selected.event_time_utc)} />
-            <DetailRow k="Severity" v={selected.severity} />
-            <DetailRow k="Confidence" v={`${(selected.confidence * 100).toFixed(0)}%`} />
-            <DetailRow k="Status" v={selected.status} />
-            <DetailRow k="Priority" v={`P${selected.priority}`} />
-          </div>
-          <h4 className="mb-1.5 mt-4 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Actions
-          </h4>
-          <AlertActions alert={selected} onSetStatus={setStatusOn} />
-          <h4 className="mb-1.5 mt-4 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Linked evidence ({selected.evidence_event_uids.length})
-          </h4>
-          <ul className="space-y-1">
-            {selected.evidence_event_uids.map((uid) => (
-              <li key={uid} className="break-all rounded border border-[#232836] bg-[#0f1218] px-2 py-1 font-mono text-[11px] text-slate-400">
-                {uid}
-              </li>
-            ))}
-          </ul>
-          <p className="mt-3 text-[11px] text-slate-500">
-            Evidence event payloads open from the event store once the event query API is exposed;
-            each alert must reference immutable stored event UIDs — the engine never invents evidence.
-          </p>
-        </Drawer>
-      )}
     </>
-  )
-}
-
-function AlertActions({
-  alert,
-  onSetStatus,
-  stop,
-}: {
-  alert: AlertRow
-  onSetStatus: (id: string, s: AlertRow['status']) => void
-  stop?: boolean
-}) {
-  const btn = (label: string, s: AlertRow['status'], cls = '') => (
-    <button
-      onClick={(e) => {
-        if (stop) e.stopPropagation()
-        onSetStatus(alert.alert_id, s)
-      }}
-      className={`rounded border border-[#2a3040] bg-[#171b24] px-1.5 py-0.5 text-[10.5px] text-slate-300 hover:border-[#3a415a] ${cls}`}
-    >
-      {label}
-    </button>
-  )
-  return (
-    <div className="flex justify-end gap-1">
-      {btn('Reviewed', 'acknowledged')}
-      {btn('Resolve', 'resolved', 'text-green-300')}
-      {btn('Escalate to case', 'escalated', 'text-[#b3a7ff]')}
-    </div>
-  )
-}
-
-function DetailRow({ k, v }: { k: string; v: string }) {
-  return (
-    <div className="flex justify-between gap-3 border-b border-[#1c212c] pb-1">
-      <span className="text-slate-500">{k}</span>
-      <span className={`text-right ${SEVERITY_COLORS[v] ? '' : 'text-slate-200'}`}>{v}</span>
-    </div>
   )
 }

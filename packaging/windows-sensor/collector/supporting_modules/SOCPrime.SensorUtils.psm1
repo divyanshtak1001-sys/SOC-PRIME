@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     SOC Prime Sensor Supporting Module for Windows PowerShell 5.1.
     Provides DPAPI token helpers, TLS 1.2 SHA-256 certificate pinning,
@@ -58,36 +58,55 @@ function Enable-SocPrimeTlsPinning {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$BackendUrl,
-        [Parameter(Mandatory = $false)][string]$PinnedSha256 = ""
+        [Parameter(Mandatory = $true)][string]$PinnedSha256
     )
 
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    if (-not $BackendUrl.ToLowerInvariant().StartsWith("https://") -or [string]::IsNullOrWhiteSpace($PinnedSha256)) {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
-        return
+    if (-not $BackendUrl.ToLowerInvariant().StartsWith("https://")) {
+        throw "Plain HTTP backend_url '$BackendUrl' is forbidden. HTTPS with certificate pinning is mandatory."
     }
 
     $expectedPin = ($PinnedSha256 -replace '[:\s-]', '').ToUpperInvariant()
-    if ($expectedPin.Length -ne 64) {
+    if ($expectedPin -notmatch '^[0-9A-F]{64}$') {
         throw "tls_pinned_sha256 must be a 64-character SHA-256 hex digest."
     }
 
+    if (-not ("SocPrimeModuleTlsPin" -as [type])) {
+        $pragma = if ($PSVersionTable.PSVersion.Major -ge 6) { "#pragma warning disable SYSLIB0014`n" } else { "" }
+        $cs = $pragma + @'
+using System;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+public static class SocPrimeModuleTlsPin {
+    public static string ExpectedHost = null;
+    public static string ExpectedPin = null;
+    public static bool Validate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs) {
+        if (cert == null || string.IsNullOrEmpty(ExpectedPin)) return false;
+        var req = sender as HttpWebRequest;
+        if (req != null && !string.IsNullOrEmpty(ExpectedHost)) {
+            if (!string.Equals(req.Address.Host, ExpectedHost, StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        using (var sha = SHA256.Create()) {
+            byte[] hash = sha.ComputeHash(cert.GetRawCertData());
+            string actual = BitConverter.ToString(hash).Replace("-", "").ToUpperInvariant();
+            return string.Equals(actual, ExpectedPin, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $cs
+    }
+
     $expectedHost = ([System.Uri]$BackendUrl).Host
-    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-        param($sender, $certificate, $chain, $sslPolicyErrors)
-        if (-not $certificate) { return $false }
-        if ($sender -is [System.Net.HttpWebRequest]) {
-            if ($sender.Address.Host -ne $expectedHost) { return $false }
-        }
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $hash = $sha.ComputeHash($certificate.GetRawCertData())
-            $actual = ([System.BitConverter]::ToString($hash) -replace '-', '').ToUpperInvariant()
-            return ($actual -eq $expectedPin)
-        } finally {
-            $sha.Dispose()
-        }
-    }.GetNewClosure()
+    [SocPrimeModuleTlsPin]::ExpectedHost = $expectedHost
+    [SocPrimeModuleTlsPin]::ExpectedPin = $expectedPin
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [System.Net.Security.RemoteCertificateValidationCallback]{
+        param($s, $c, $ch, $e)
+        return [SocPrimeModuleTlsPin]::Validate($s, $c, $ch, $e)
+    }
 }
 
 function Get-SocPrimeWindowsEditionInfo {

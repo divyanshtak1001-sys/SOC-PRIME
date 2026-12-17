@@ -64,6 +64,11 @@ class EventModel(Base):
     __table_args__ = (
         Index("ix_events_time_host", "event_time_utc", "host"),
         Index("ix_events_channel_event_id", "channel", "event_id"),
+        Index("ix_events_ingested_id", "ingested_at_utc", "id"),
+        Index("ix_events_host_time_id", "host", "event_time_utc", "id"),
+        Index("ix_events_time_id", "event_time_utc", "id"),
+        Index("ix_events_provider", "provider"),
+        Index("ix_events_source", "source"),
     )
 
 
@@ -126,3 +131,71 @@ class CollectorNoticeModel(Base):
     received_at_utc: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, index=True
     )
+
+
+class AlertModel(Base):
+    """Persistent lifecycle state for deterministic, evidence-backed alerts."""
+
+    __tablename__ = "alerts"
+
+    alert_uid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    rule_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    confidence: Mapped[float] = mapped_column(nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    host: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    first_seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    event_uids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    tags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    correlation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="new", index=True)
+    verdict: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unreviewed", server_default="unreviewed", index=True
+    )
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    history_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+
+    __table_args__ = (
+        Index("ix_alerts_last_seen_status", "last_seen_utc", "status"),
+        Index("ix_alerts_last_seen_severity", "last_seen_utc", "severity"),
+    )
+
+
+class ThreatCaseModel(Base):
+    """Persistent case snapshot and analyst lifecycle history."""
+
+    __tablename__ = "threat_cases"
+
+    case_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    host: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    classification: Mapped[str] = mapped_column(String(256), nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    confidence: Mapped[float] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open", index=True)
+    finding_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    evidence_uids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    notes_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    history_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    first_seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_cases_last_seen_status", "last_seen_utc", "status"),)
+
+
+class ReportModel(Base):
+    """Immutable generated report snapshots with source evidence references."""
+
+    __tablename__ = "reports"
+
+    report_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    report_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    start_time_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    end_time_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)

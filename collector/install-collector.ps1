@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     SOC Prime Least-Privilege Collector Installer for Windows (PowerShell 5.1).
 

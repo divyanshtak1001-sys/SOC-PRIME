@@ -269,14 +269,28 @@ def test_rate_limiting_behavior(test_client: TestClient) -> None:
 
 
 def test_health_endpoint(test_client: TestClient) -> None:
-    """Verify GET /api/v1/health returns ok status and database WAL state."""
+    """Verify GET /api/v1/health and /api/v1/ready return ok status and database WAL state."""
     response = test_client.get("/api/v1/health")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "ok"
+    assert data["ready"] is True
     assert data["version"] == "0.1.0"
     assert data["database"] == "connected"
     assert data["wal_mode"] is True
+    assert data["collector_auth_configured"] is True
+    assert data["ingest_available"] is True
+    assert data["sse_available"] is True
+
+    ready_resp = test_client.get("/api/v1/ready")
+    assert ready_resp.status_code == 200
+    assert ready_resp.json()["ready"] is True
+
+    # Unconfigured collector token makes /ready fail closed (503)
+    app.dependency_overrides[get_settings] = lambda: Settings(collector_token="")  # type: ignore[arg-type]
+    unready_resp = test_client.get("/api/v1/ready")
+    assert unready_resp.status_code == 503
+    assert unready_resp.json()["ready"] is False
 
 
 def test_unconfigured_collector_token_fails_closed(test_client: TestClient) -> None:

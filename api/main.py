@@ -10,10 +10,13 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from api.config import get_settings
+from api.routers.assistant import router as assistant_router
 from api.routers.collectors import collector_push_router, collector_read_router
 from api.routers.events import router as events_router
 from api.routers.health import router as health_router
 from api.routers.ingest import router as ingest_router
+from api.routers.search import router as search_router
+from api.routers.security_ops import router as security_ops_router
 
 # Configure structured logging
 logging.basicConfig(
@@ -98,7 +101,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -108,6 +111,9 @@ def create_app() -> FastAPI:
     app.include_router(collector_push_router, prefix="/api/v1")
     app.include_router(collector_read_router, prefix="/api/v1")
     app.include_router(events_router, prefix="/api/v1")
+    app.include_router(assistant_router, prefix="/api/v1")
+    app.include_router(search_router, prefix="/api/v1")
+    app.include_router(security_ops_router, prefix="/api/v1")
 
     return app
 

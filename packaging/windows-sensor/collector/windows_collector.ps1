@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     SOC Prime Windows Telemetry Collector (PowerShell 5.1).
 
@@ -6,8 +6,8 @@
     Low-privilege, non-interactive Windows Event Log collector running as
     NT AUTHORITY\LOCAL SERVICE. Polls configured Windows event channels
     (Sysmon, Security, PowerShell, System), extracts unmodified raw XML via
-    .ToXml(), and transmits bounded batches to the authenticated Kali Linux
-    SOC Prime server.
+    .ToXml(), and transmits bounded batches to the authenticated local SOC Prime
+    backend over pinned HTTPS.
 
     Features:
     - Single-instance mutex guard (no overlapping collector instances)
@@ -33,10 +33,10 @@
     Sends a single authenticated heartbeat with measured resource telemetry and exits.
 
 .NOTES
-    UNVERIFIED until run inside dedicated Windows 10/11 VM:
-    - Get-WinEvent XPath EventRecordID filtering behavior on real channels
+    UNVERIFIED until run on physical Windows 10/11:
+    - EventRecordID XPath filtering verified on System; other channels and resets remain unverified
     - EventRecordID behavior after log clear or rotation
-    - NT AUTHORITY\LOCAL SERVICE read access after SDDL / Event Log Readers setup
+    - NT AUTHORITY\LOCAL SERVICE read access limited to configured event channels
     - DPAPI CurrentUser profile persistence under LOCAL SERVICE scheduled task
 #>
 
@@ -247,53 +247,168 @@ function Load-CollectorToken {
     return $rawContent
 }
 
+$script:PinnedTlsSha256 = ""
+$script:PinnedTlsHost = ""
+
+function Initialize-CollectorTlsHelper {
+    if ("SocPrimeCollectorTls" -as [type]) { return }
+    $pragma = if ($PSVersionTable.PSVersion.Major -ge 6) { "#pragma warning disable SYSLIB0014`n" } else { "" }
+    $cs = $pragma + @'
+using System;
+using System.Collections;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+public sealed class SocPrimeCollectorHttpResult {
+    public bool Success;
+    public int StatusCode;
+    public string Body;
+    public string RetryAfter;
+    public string ErrorType;
+    public string ErrorMessage;
+}
+
+public static class SocPrimeCollectorTls {
+    public static string ExpectedHost = null;
+    public static string ExpectedPin = null;
+
+    public static string ComputeCertSha256(X509Certificate cert) {
+        if (cert == null) return null;
+        using (var sha = SHA256.Create()) {
+            byte[] hash = sha.ComputeHash(cert.GetRawCertData());
+            return BitConverter.ToString(hash).Replace("-", "").ToUpperInvariant();
+        }
+    }
+
+    public static bool ValidatePinnedCert(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs) {
+        if (cert == null || string.IsNullOrEmpty(ExpectedPin)) return false;
+        var req = sender as HttpWebRequest;
+        if (req != null && !string.IsNullOrEmpty(ExpectedHost)) {
+            if (!string.Equals(req.Address.Host, ExpectedHost, StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return string.Equals(ComputeCertSha256(cert), ExpectedPin, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static void ConfigurePin(string host, string pin) {
+        ExpectedHost = host;
+        ExpectedPin = pin;
+        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        ServicePointManager.ServerCertificateValidationCallback = new RemoteCertificateValidationCallback(ValidatePinnedCert);
+    }
+
+    public static SocPrimeCollectorHttpResult SendPinnedRequest(string url, string method, string body, IDictionary headers, string expectedHost, string expectedPin, int timeoutMs) {
+        var outRes = new SocPrimeCollectorHttpResult();
+        outRes.Success = false;
+        outRes.StatusCode = 0;
+        outRes.ErrorType = "unknown";
+        try {
+            var uri = new Uri(url);
+            if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) {
+                outRes.ErrorType = "insecure_scheme";
+                outRes.ErrorMessage = "Refusing plain HTTP scheme; HTTPS with certificate pinning is mandatory.";
+                return outRes;
+            }
+            if (string.IsNullOrEmpty(expectedPin) || expectedPin.Length != 64) {
+                outRes.ErrorType = "invalid_pin";
+                outRes.ErrorMessage = "Configured tls_pinned_sha256 must be 64 hex characters.";
+                return outRes;
+            }
+            ConfigurePin(expectedHost, expectedPin);
+            var req = (HttpWebRequest)WebRequest.Create(uri);
+            req.Method = method;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.ServerCertificateValidationCallback = delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs) {
+                if (cert == null) return false;
+                if (!string.IsNullOrEmpty(expectedHost) && !string.Equals(uri.Host, expectedHost, StringComparison.OrdinalIgnoreCase)) return false;
+                return string.Equals(ComputeCertSha256(cert), expectedPin, StringComparison.OrdinalIgnoreCase);
+            };
+            if (headers != null) {
+                foreach (DictionaryEntry de in headers) {
+                    string k = Convert.ToString(de.Key);
+                    string v = Convert.ToString(de.Value);
+                    if (string.Equals(k, "Content-Type", StringComparison.OrdinalIgnoreCase)) {
+                        req.ContentType = v;
+                    } else {
+                        req.Headers[k] = v;
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(body)) {
+                if (string.IsNullOrEmpty(req.ContentType)) req.ContentType = "application/json; charset=utf-8";
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                req.ContentLength = bytes.Length;
+                using (Stream reqStream = req.GetRequestStream()) {
+                    reqStream.Write(bytes, 0, bytes.Length);
+                }
+            }
+            using (var resp = (HttpWebResponse)req.GetResponse()) {
+                outRes.StatusCode = (int)resp.StatusCode;
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+                    outRes.Body = sr.ReadToEnd();
+                }
+                outRes.Success = (outRes.StatusCode >= 200 && outRes.StatusCode < 300);
+                outRes.ErrorType = "none";
+                outRes.ErrorMessage = "";
+                return outRes;
+            }
+        } catch (WebException wex) {
+            if (wex.Response != null) {
+                var hresp = (HttpWebResponse)wex.Response;
+                outRes.StatusCode = (int)hresp.StatusCode;
+                outRes.RetryAfter = hresp.Headers["Retry-After"];
+                using (var sr = new StreamReader(hresp.GetResponseStream(), Encoding.UTF8)) {
+                    outRes.Body = sr.ReadToEnd();
+                }
+                outRes.ErrorType = "http_status";
+                outRes.ErrorMessage = "HTTP " + outRes.StatusCode + ": " + wex.Message;
+            } else if (wex.Status == WebExceptionStatus.Timeout) {
+                outRes.ErrorType = "timeout";
+                outRes.ErrorMessage = wex.Message;
+            } else if (wex.Status == WebExceptionStatus.TrustFailure || wex.Status == WebExceptionStatus.SecureChannelFailure || (wex.InnerException is AuthenticationException) || wex.Message.IndexOf("SSL", StringComparison.OrdinalIgnoreCase) >= 0) {
+                outRes.ErrorType = "tls_validation_failed";
+                outRes.ErrorMessage = wex.Message + (wex.InnerException != null ? " | " + wex.InnerException.Message : "");
+            } else {
+                outRes.ErrorType = "connection_failed";
+                outRes.ErrorMessage = wex.Message;
+            }
+            return outRes;
+        } catch (Exception ex) {
+            outRes.ErrorType = "tls_or_connection_failed";
+            outRes.ErrorMessage = ex.Message;
+            return outRes;
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $cs
+}
+
 function Configure-TlsSecurity {
     param(
         [string]$BackendUrl,
         [string]$PinnedSha256
     )
 
-    # Enable TLS 1.2 explicitly (PowerShell 5.1 defaults to older TLS without this)
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-
     if (-not $BackendUrl.ToLowerInvariant().StartsWith("https://")) {
-        return
-    }
-
-    if ([string]::IsNullOrWhiteSpace($PinnedSha256)) {
-        # Use standard OS CA validation
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
-        return
+        throw "Plain HTTP backend_url '$BackendUrl' is forbidden. HTTPS with TLS certificate pinning is mandatory."
     }
 
     $expectedPin = ($PinnedSha256 -replace '[:\s-]', '').ToUpperInvariant()
-    if ($expectedPin.Length -ne 64) {
+    if ($expectedPin -notmatch '^[0-9A-F]{64}$') {
         throw "Configured tls_pinned_sha256 must be a 64-character SHA-256 hex digest"
     }
 
+    Initialize-CollectorTlsHelper
     $uriObj = [System.Uri]$BackendUrl
-    $expectedHost = $uriObj.Host
-
-    # Scope validation strictly to target backend host and exact SHA-256 certificate digest
-    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-        param($sender, $certificate, $chain, $sslPolicyErrors)
-        if (-not $certificate) { return $false }
-
-        if ($sender -is [System.Net.HttpWebRequest]) {
-            if ($sender.Address.Host -ne $expectedHost) {
-                return $false
-            }
-        }
-
-        $sha256 = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $hashBytes = $sha256.ComputeHash($certificate.GetRawCertData())
-            $actualPin = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToUpperInvariant()
-            return ($actualPin -eq $expectedPin)
-        } finally {
-            $sha256.Dispose()
-        }
-    }.GetNewClosure()
+    $script:PinnedTlsHost = $uriObj.Host
+    $script:PinnedTlsSha256 = $expectedPin
+    [SocPrimeCollectorTls]::ConfigurePin($script:PinnedTlsHost, $script:PinnedTlsSha256)
 }
 
 # ------------------------------------------------------------------------------
@@ -309,7 +424,14 @@ function Load-Checkpoints {
             $content = Get-Content -Path $Path -Raw -Encoding UTF8 -ErrorAction Stop
             $json = $content | ConvertFrom-Json
             foreach ($prop in $json.PSObject.Properties) {
-                $checkpoints[$prop.Name] = [int64]$prop.Value
+                $value = $prop.Value
+                while ($value -is [array]) {
+                    if ($value.Count -ne 1) {
+                        throw "Checkpoint '$($prop.Name)' must contain one record ID, got $($value.Count) values"
+                    }
+                    $value = $value[0]
+                }
+                $checkpoints[$prop.Name] = [int64]$value
             }
         } catch {
             Write-CollectorLog "Failed to parse checkpoint file '$Path'; defaulting missing channels to 0: $_" -Level "WARN"
@@ -370,7 +492,7 @@ function Update-StatusFile {
         $usage = Get-MeasuredResourceUsage
         $statusDoc = @{
             collector_id           = $Config.collector_id
-            host                   = $env:COMPUTERNAME.ToLowerInvariant()
+            host                   = [System.Environment]::MachineName.ToLowerInvariant()
             pid                    = $PID
             identity               = $identity
             collector_version      = $script:CollectorVersion
@@ -411,50 +533,50 @@ function Send-HttpRequestWithRetry {
         "Content-Type"  = "application/json; charset=utf-8"
     }
 
+    Initialize-CollectorTlsHelper
     $delay = 1
     $attempt = 0
 
     while ($attempt -lt $MaxRetries) {
         $attempt++
-        try {
-            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
-            $response = Invoke-RestMethod -Uri $Uri -Method $Method -Headers $headers -Body $bodyBytes -TimeoutSec 15 -ErrorAction Stop
-            return @{ Success = $true; Data = $response; StatusCode = 200; AuthError = $false }
-        } catch {
-            $statusCode = 0
-            $retryAfter = $null
+        $res = [SocPrimeCollectorTls]::SendPinnedRequest($Uri, $Method, $Body, $headers, $script:PinnedTlsHost, $script:PinnedTlsSha256, 15000)
 
-            if ($_.Exception.Response) {
-                $statusCode = [int]$_.Exception.Response.StatusCode
-                $rawHeaders = $_.Exception.Response.Headers
-                if ($rawHeaders -and $rawHeaders["Retry-After"]) {
-                    [int]::TryParse($rawHeaders["Retry-After"], [ref]$retryAfter) | Out-Null
-                }
+        if ($res.Success) {
+            $parsed = $null
+            if (-not [string]::IsNullOrWhiteSpace($res.Body)) {
+                try { $parsed = $res.Body | ConvertFrom-Json } catch {}
             }
+            return @{ Success = $true; Data = $parsed; StatusCode = [int]$res.StatusCode; AuthError = $false }
+        }
 
-            $errMsg = $_.Exception.Message
+        $statusCode = [int]$res.StatusCode
+        $retryAfter = $null
+        if ($res.RetryAfter) {
+            [int]::TryParse($res.RetryAfter, [ref]$retryAfter) | Out-Null
+        }
+        $errMsg = $res.ErrorMessage
 
-            # Fail fast on non-transient client/authentication errors (400, 401, 403, 422)
-            if ($statusCode -in @(400, 401, 403, 422)) {
-                $isAuth = ($statusCode -eq 401 -or $statusCode -eq 403)
-                Write-CollectorLog "HTTP $Method to $Uri rejected (status: $statusCode, non-retryable): $errMsg" -Level "ERROR"
-                return @{ Success = $false; Error = $errMsg; StatusCode = $statusCode; AuthError = $isAuth }
-            }
+        # Fail fast on non-transient client/authentication/TLS pin errors
+        if ($statusCode -in @(400, 401, 403, 422) -or $res.ErrorType -in @("insecure_scheme", "invalid_pin")) {
+            $isAuth = ($statusCode -eq 401 -or $statusCode -eq 403)
+            Write-CollectorLog "HTTP $Method to $Uri rejected (status: $statusCode, type: $($res.ErrorType)): $errMsg" -Level "ERROR"
+            return @{ Success = $false; Error = $errMsg; StatusCode = $statusCode; AuthError = $isAuth }
+        }
 
-            Write-CollectorLog "HTTP $Method to $Uri failed (attempt $attempt/$MaxRetries, status: $statusCode): $errMsg" -Level "WARN"
+        Write-CollectorLog "HTTP $Method to $Uri failed (attempt $attempt/$MaxRetries, status: $statusCode, type: $($res.ErrorType)): $errMsg" -Level "WARN"
 
-            if ($attempt -ge $MaxRetries) {
-                return @{ Success = $false; Error = $errMsg; StatusCode = $statusCode; AuthError = $false }
-            }
+        if ($attempt -ge $MaxRetries) {
+            return @{ Success = $false; Error = $errMsg; StatusCode = $statusCode; AuthError = $false }
+        }
 
-            if ($statusCode -eq 503 -and $retryAfter -gt 0) {
-                $cappedRetry = [Math]::Min($retryAfter, 60)
-                Write-CollectorLog "Honoring 503 Retry-After header: sleeping ${cappedRetry}s" -Level "INFO"
-                Start-Sleep -Seconds $cappedRetry
-            } else {
-                Start-Sleep -Seconds $delay
-                $delay = [Math]::Min($delay * 2, 30)
-            }
+        if ($statusCode -eq 503 -and $retryAfter -gt 0) {
+            $cappedRetry = [Math]::Min($retryAfter, 60)
+            Write-CollectorLog "Honoring 503 Retry-After header: sleeping ${cappedRetry}s" -Level "INFO"
+            Start-Sleep -Seconds $cappedRetry
+        } else {
+            $jitterMs = Get-Random -Minimum 0 -Maximum 1000
+            Start-Sleep -Milliseconds (($delay * 1000) + $jitterMs)
+            $delay = [Math]::Min($delay * 2, 30)
         }
     }
 
@@ -492,7 +614,7 @@ function Send-CollectorHeartbeat {
     $usage = Get-MeasuredResourceUsage
     $payloadObj = @{
         collector_id      = $CollectorId
-        host              = $env:COMPUTERNAME.ToLowerInvariant()
+        host              = [System.Environment]::MachineName.ToLowerInvariant()
         collector_version = $script:CollectorVersion
         status            = $ReportedStatus
         channels          = $channelStatuses
@@ -507,7 +629,7 @@ function Send-CollectorHeartbeat {
     if ($res.Success) {
         $script:LastHeartbeatUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
         if ($script:ServerOnline -eq $false) {
-            Write-CollectorLog "Reconnected to SOC Prime Linux server ($BackendUrl)" -Level "INFO"
+            Write-CollectorLog "Reconnected to SOC Prime backend ($BackendUrl)" -Level "INFO"
         }
         $script:ServerOnline = $true
         $script:LastErrorText = $null
@@ -537,7 +659,7 @@ function Send-CheckpointResetNotice {
 
     $payload = @{
         collector_id        = $CollectorId
-        host                = $env:COMPUTERNAME.ToLowerInvariant()
+        host                = [System.Environment]::MachineName.ToLowerInvariant()
         channel             = $Channel
         previous_checkpoint = [int64]$PreviousCheckpoint
         observed_record_id  = [int64]$ObservedRecordId
@@ -608,20 +730,23 @@ function Poll-ChannelEvents {
         [int]$BatchSize
     )
 
-    # UNVERIFIED: Get-WinEvent XPath EventRecordID filtering behavior must be validated on live VM.
+    # EventRecordID filtering is tested against System on the current Windows host.
     $xpath = "*[System[EventRecordID > $CurrentCheckpoint]]"
 
     try {
+        # Return the array as-is; PowerShell unrolls a returned array into the pipeline and
+        # the caller re-wraps it with @(...). Do NOT use the unary comma here, which would
+        # produce Object[] containing Object[] and break $evt.RecordId.
         $events = @(Get-WinEvent -LogName $Channel -FilterXPath $xpath -MaxEvents $BatchSize -Oldest -ErrorAction Stop)
-        return ,$events
+        return $events
     } catch {
         $msg = $_.Exception.Message
         if ($msg -match "No events were found" -or $_.FullyQualifiedErrorId -match "NoMatchingEventsFound") {
-            return ,@()
+            return @()
         }
         Write-CollectorLog "Get-WinEvent failed for channel '$Channel': $msg" -Level "WARN"
         $script:LastErrorText = "Channel read error ($Channel): $msg"
-        return ,@()
+        return @()
     }
 }
 
@@ -776,6 +901,14 @@ function Start-Collector {
             # Poll each channel in bounded batches
             foreach ($channel in $config.channels) {
                 $curCheckpoint = $checkpoints[$channel]
+                while ($curCheckpoint -is [array]) {
+                    if ($curCheckpoint.Count -ne 1) {
+                        throw "Checkpoint '$channel' must contain one record ID, got $($curCheckpoint.Count) values"
+                    }
+                    $curCheckpoint = $curCheckpoint[0]
+                }
+                $curCheckpoint = [int64]$curCheckpoint
+                $checkpoints[$channel] = $curCheckpoint
                 $events = @(Poll-ChannelEvents -Channel $channel -CurrentCheckpoint $curCheckpoint -BatchSize $config.batch_size)
 
                 if ($events.Count -eq 0) {
@@ -826,7 +959,7 @@ function Start-Collector {
                 $batchPayloadObj = @{
                     batch_id     = $batchId
                     collector_id = $config.collector_id
-                    host         = $env:COMPUTERNAME.ToLowerInvariant()
+                    host         = [System.Environment]::MachineName.ToLowerInvariant()
                     events       = $rawEventEnvelopes
                 }
                 $batchPayload = $batchPayloadObj | ConvertTo-Json -Depth 5
@@ -871,9 +1004,10 @@ function Start-Collector {
 
             if ($anyCycleFailure) {
                 $offlineStreak = [Math]::Min($offlineStreak + 1, 5)
-                $sleepSec = [Math]::Min(60, [int]([Math]::Pow(2, $offlineStreak) * [int]$config.poll_interval_seconds))
+                $baseSleep = [Math]::Min(60, [int]([Math]::Pow(2, $offlineStreak) * [int]$config.poll_interval_seconds))
+                $jitterSec = Get-Random -Minimum 0 -Maximum 4
                 Update-StatusFile -Config $config -State "offline_retrying" -Checkpoints $checkpoints -LagMetrics $lagMetrics
-                Start-Sleep -Seconds $sleepSec
+                Start-Sleep -Seconds ([Math]::Min(65, $baseSleep + $jitterSec))
             } else {
                 $offlineStreak = 0
                 $curState = if ($script:ServerOnline -eq $false) { "offline_retrying" } else { "running" }

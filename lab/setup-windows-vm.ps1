@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     SOC Prime Lab Sensor Setup Script for Windows 10/11 VM.
 
@@ -19,9 +19,9 @@
 [CmdletBinding()]
 param()
 
-$Host.UI.RawUI.WindowTitle = "SOC Prime — Lab VM Sensor Configuration"
+$Host.UI.RawUI.WindowTitle = "SOC Prime - Lab VM Sensor Configuration"
 Write-Host "====================================================================" -ForegroundColor Cyan
-Write-Host "         SOC PRIME — WINDOWS LAB SENSOR CONFIGURATION               " -ForegroundColor Cyan
+Write-Host "         SOC PRIME - WINDOWS LAB SENSOR CONFIGURATION               " -ForegroundColor Cyan
 Write-Host "====================================================================" -ForegroundColor Cyan
 Write-Host "Target: Dedicated Windows Lab Sensor VM"
 Write-Host "Backend Listener Target: http://192.168.56.1:8001"
@@ -62,9 +62,9 @@ $collectorPort = 8001
 
 $testConn = Test-NetConnection -ComputerName $hostOnlyIp -Port $collectorPort -WarningAction SilentlyContinue
 if ($testConn.TcpTestSucceeded) {
-    Write-Host "  -> Host listener reachability at $hostOnlyIp`:$collectorPort: SUCCESS" -ForegroundColor Green
+    Write-Host "  -> Host listener reachability at ${hostOnlyIp}:${collectorPort}: SUCCESS" -ForegroundColor Green
 } else {
-    Write-Host "  -> WARNING: Cannot reach $hostOnlyIp`:$collectorPort." -ForegroundColor Yellow
+    Write-Host "  -> WARNING: Cannot reach ${hostOnlyIp}:${collectorPort}." -ForegroundColor Yellow
     Write-Host "     Ensure Kali uvicorn collector listener is running and ufw firewall permits port 8001." -ForegroundColor Gray
     Write-Host "     (Continuing setup, but network connectivity must be resolved before collection starts)." -ForegroundColor Gray
 }

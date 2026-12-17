@@ -18,11 +18,11 @@ export function Panel({
 }) {
   return (
     <section
-      className={`rounded-md border border-[#232836] bg-[#12151c] ${className}`}
+      className={`rounded-lg border border-soc-border bg-soc-panel shadow-[var(--soc-panel-shadow)] ${className}`}
     >
       {(title || actions) && (
-        <header className="flex items-center justify-between border-b border-[#232836] px-3 py-2">
-          <h2 className="text-[12px] font-semibold uppercase tracking-wider text-slate-300">
+        <header className="flex min-h-9 items-center justify-between gap-3 border-b border-[#252b39] px-3 py-2">
+          <h2 className="text-[11px] font-semibold uppercase tracking-[0.09em] text-slate-300">
             {title}
           </h2>
           <div className="flex items-center gap-2">{actions}</div>
@@ -55,14 +55,14 @@ export function StatCard({
           ? 'text-[#9d8ffb]'
           : 'text-slate-100'
   return (
-    <div className="rounded-md border border-[#232836] bg-[#12151c] p-3">
+    <div className="rounded-lg border border-soc-border bg-soc-panel p-3 shadow-[var(--soc-panel-shadow)]">
       <div className="flex items-center justify-between">
-        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+        <span className="text-[10px] font-semibold uppercase tracking-[0.09em] text-slate-400">
           {label}
         </span>
         {icon && <span className="text-slate-500">{icon}</span>}
       </div>
-      <div className={`tabular mt-1 text-2xl font-semibold ${toneCls}`}>{value}</div>
+      <div className={`tabular mt-1 text-[clamp(1.35rem,2vw,1.65rem)] font-semibold tracking-tight ${toneCls}`}>{value}</div>
       {sub && <div className="mt-0.5 text-[11px] text-slate-500">{sub}</div>}
     </div>
   )

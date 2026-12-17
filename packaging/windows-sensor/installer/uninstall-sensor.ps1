@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Cleanly uninstalls ONLY SOC Prime sensor components.
     Never uninstalls Sysmon, unrelated Windows services, or user documents.
@@ -19,7 +19,7 @@ if (-not (Test-IsAdministrator)) {
 
 Write-Host ""
 Write-Host "====================================================================" -ForegroundColor Yellow
-Write-Host "              SOC PRIME WINDOWS SENSOR — UNINSTALLER                " -ForegroundColor Yellow
+Write-Host "              SOC PRIME WINDOWS SENSOR - UNINSTALLER                " -ForegroundColor Yellow
 Write-Host "====================================================================" -ForegroundColor Yellow
 Write-Host "This will remove ONLY SOC Prime sensor tasks, scripts, and protected token."
 Write-Host "Sysmon, Windows Audit Policies, and user files will NOT be modified."
@@ -29,7 +29,7 @@ if (-not $ForceYes) {
     $confirm = Read-Host "Proceed with uninstalling SOC Prime Windows Sensor? [y/N]"
     if ($confirm -notmatch '^(?i)y(es)?$') {
         Write-Host "Uninstall cancelled." -ForegroundColor Gray
-        exit 0
+        exit 2
     }
 }
 

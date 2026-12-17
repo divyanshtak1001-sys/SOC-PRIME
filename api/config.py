@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, description="Local API/UI binding port")
     collector_host: str = Field(
         default="127.0.0.1",
-        description="Scoped collector listener IP (e.g., VirtualBox host-only adapter 192.168.56.1)",
+        description="Loopback-only collector listener IP",
     )
     collector_port: int = Field(default=8001, description="Scoped collector listener port")
     collector_offline_threshold_seconds: int = Field(
@@ -40,7 +40,7 @@ class Settings(BaseSettings):
         if cleaned in ("0.0.0.0", "::", "*"):  # noqa: S104 - explicitly rejecting wildcard bind
             raise ValueError(
                 "Binding to wildcard address '0.0.0.0' or '::' is forbidden; "
-                "use 127.0.0.1 or the explicit host-only adapter IP."
+                "use 127.0.0.1 or a specific trusted interface address."
             )
         return cleaned
 
@@ -53,6 +53,16 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         description="Dedicated bearer token for the collector endpoint (loaded from SOC_PRIME_COLLECTOR_TOKEN)",
     )
+
+    # Optional AI investigation provider. Secrets are backend-only and never exposed by APIs.
+    llm_provider: str = Field(
+        default="ollama", description="AI provider: gemini, ollama, or disabled"
+    )
+    gemini_api_key: SecretStr = Field(default=SecretStr(""), description="Gemini API key")
+    gemini_model: str = Field(
+        default="gemini-3.5-flash-lite", description="Gemini Interactions model ID"
+    )
+    gemini_timeout_seconds: int = Field(default=60, ge=5, le=120)
 
     # Database
     database_url: str = Field(

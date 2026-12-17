@@ -1,7 +1,7 @@
-"""Scoped collector-only FastAPI ASGI application.
+"""Loopback-scoped collector-only FastAPI ASGI application.
 
-Designed to bind ONLY to the isolated VirtualBox host-only adapter IP (e.g. 192.168.56.1:8001)
-behind a scoped ufw firewall rule. Never exposes read APIs, UI routes, cases, or events.
+The native Windows deployment binds this listener to 127.0.0.1 and exposes only health,
+authenticated ingestion, and collector push routes. It never exposes UI or read APIs.
 """
 
 from fastapi import FastAPI
@@ -17,7 +17,7 @@ def create_collector_app() -> FastAPI:
     c_app = FastAPI(
         title="SOC Prime Scoped Collector Listener",
         version="0.1.0",
-        description="Authenticated collector-only listener for the isolated lab VM",
+        description="Authenticated collector-only listener for the native Windows sensor",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
